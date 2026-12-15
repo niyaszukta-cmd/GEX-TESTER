@@ -554,7 +554,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
     if cfg["entry_date"].weekday() >= 5 or cfg["exit_date"].weekday() >= 5:
         raise ReplayError("Entry and exit dates must be trading days.")
     if not specs:
-        raise ReplayError("Add at least one leg.")
+        raise ReplayError("Switch on at least one leg (use the toggle at the top of each leg).")
 
     legs = []
     for i, s in enumerate(specs):
@@ -1170,7 +1170,7 @@ def cb_duplicate(lid):
     mode = ss[f"mode_{lid}"]
     new = _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
                    exp=ss[f"exp_{lid}"], after=lid)
-    for k in ("pxm_l", "pxm_h", "pxe_h", "pxv", "pxx"):
+    for k in ("on", "pxm_l", "pxm_h", "pxe_h", "pxv", "pxx"):
         if f"{k}_{lid}" in ss:
             ss[f"{k}_{new}"] = ss[f"{k}_{lid}"]
 
@@ -1192,13 +1192,16 @@ def cb_clear():
     st.session_state["leg_ids"] = []
 
 
-def collect_specs() -> List[dict]:
+def collect_specs(active_only: bool = True) -> List[dict]:
+    """Leg specs for the fetch and the analysis. Switched-off legs are left out unless active_only is False."""
     ss = st.session_state
     live = ss.get("app_mode") == "Plan live"
     out = []
     for lid in ss.get("leg_ids", []):
+        if active_only and not ss.get(f"on_{lid}", True):
+            continue
         mode = ss[f"mode_{lid}"]
-        out.append(dict(act=ss[f"act_{lid}"], type=ss[f"typ_{lid}"], exp=ss[f"exp_{lid}"],
+        out.append(dict(on=bool(ss.get(f"on_{lid}", True)), act=ss[f"act_{lid}"], type=ss[f"typ_{lid}"], exp=ss[f"exp_{lid}"],
                         cdate=ss.get(f"cdate_{lid}"), mode=mode, val=ss.get(f"val_{lid}_{mode}", 0.0),
                         lots=ss[f"lots_{lid}"],
                         pxm=ss.get(f"pxm_l_{lid}" if live else f"pxm_h_{lid}", "Plan default" if live else "Market"),
@@ -1213,7 +1216,10 @@ def render_leg_editor(symbol: str, entry_date: date):
     css = []
     for lid in ss["leg_ids"]:
         col = "#16a37a" if ss.get(f"act_{lid}") == "BUY" else "#e5484d"
-        css.append(f".st-key-legbox_{lid}{{border-left:4px solid {col} !important;}}")
+        if ss.get(f"on_{lid}", True):
+            css.append(f".st-key-legbox_{lid}{{border-left:4px solid {col} !important;}}")
+        else:
+            css.append(f".st-key-legbox_{lid}{{border-left:4px solid rgba(148,163,184,.5) !important;opacity:.5;}}")
     st.markdown(f"<style>{''.join(css)}</style>", unsafe_allow_html=True)
 
     if ss.get("_fx_sym") is None:
@@ -1228,7 +1234,9 @@ def render_leg_editor(symbol: str, entry_date: date):
             ss[f"exp_{lid}"] = "Weekly 1" if "Weekly 1" in opts else "Monthly 1"
         with st.container(border=True, key=f"legbox_{lid}"):
             h1, h2, h3 = st.columns([5, 1, 1])
-            h1.markdown(f"**Leg {n}**")
+            ss.setdefault(f"on_{lid}", True)
+            h1.toggle(f"Leg {n}", key=f"on_{lid}", help="Switch a leg off to leave it out of the fetch and the analysis. "
+                                                       "Its settings are kept.")
             h2.button("⧉", key=f"dup_{lid}", help="Duplicate this leg", on_click=cb_duplicate, args=(lid,))
             h3.button("✕", key=f"del_{lid}", help="Remove this leg", on_click=cb_delete, args=(lid,))
             c1, c2 = st.columns(2)
@@ -1504,7 +1512,7 @@ def _snap(d: date, listed: List[date]) -> date:
 
 def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str, nonce: int) -> dict:
     if not specs:
-        raise PlanError("Add at least one leg.")
+        raise PlanError("Switch on at least one leg (use the toggle at the top of each leg).")
     now = now_ist()
     today = plan_ref_date()
     listed = expiries_cached(source, symbol, today.isoformat())
@@ -1706,6 +1714,7 @@ def cb_load_plan():
         lid = _new_leg(sp["act"], sp["type"], 1, sp["mode"], sp["val"], sp["lots"], exp=sp["exp"])
         st.session_state[f"pxm_l_{lid}"] = sp.get("pxm") if sp.get("pxm") in PX_LIVE else "Plan default"
         st.session_state[f"pxv_{lid}"] = float(sp.get("pxv") or 0.0)
+        st.session_state[f"on_{lid}"] = bool(sp.get("on", True))
         if sp.get("cdate"):
             try:
                 cd = date.fromisoformat(sp["cdate"])
@@ -1875,7 +1884,7 @@ def render_plan(plan: dict, stt: dict):
         st.text_area("Notes", key="plan_notes", height=80)
         record = dict(name=ss.get("plan_name", "").strip(), saved_at=now_ist().isoformat(timespec="seconds"),
                       symbol=plan["symbol"], lot=plan["lot"], basis=plan["basis"],
-                      legs=[{**sp, "cdate": sp["cdate"].isoformat() if sp.get("cdate") else None} for sp in collect_specs()],
+                      legs=[{**sp, "cdate": sp["cdate"].isoformat() if sp.get("cdate") else None} for sp in collect_specs(active_only=False)],
                       target=float(target), stop=float(stop), notes=ss.get("plan_notes", ""),
                       snapshot=dict(spot=plan["spot"], net=net, max_profit=stt["max_p"], max_loss=stt["max_l"],
                                     pop=stt["pop"], at=plan["fetched"]))
