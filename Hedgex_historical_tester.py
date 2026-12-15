@@ -830,22 +830,17 @@ def render_header(R: dict):
              f'<span class="hx-chip">{c["interval"]} min bars</span>',
              f'<span class="hx-chip">Fill: {c["fill"]}</span>',
              f'<span class="hx-chip {"live" if c["source"] == "live" else "sim"}">'
-             f'{"Dhan live data" if c["source"] == "live" else "Simulated data"}</span>']
+             f'{"P&L from Dhan data" if c["source"] == "live" else "Simulated data"}</span>']
     st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
 
 
 def render_hero(R: dict):
     pnl = R["pnl"]
     g = R["grid"]
-    peak, dd = -1e18, 0.0
-    for v in pnl:
-        peak = max(peak, v)
-        dd = min(dd, v - peak)
     net = sum(-L["sign"] * L["prices"][0] * L["qty"] for L in R["legs"])
     calls = "n/a" if R["calls"] is None else str(R["calls"])
     kpis = [("Best point", money(pnl.max(), True), cls(pnl.max()), "Highest P&L during the hold"),
             ("Worst point", money(pnl.min(), True), cls(pnl.min()), "Lowest P&L during the hold"),
-            ("Max drawdown", money(dd), cls(dd), "Largest fall from a peak"),
             ("Net credit" if net >= 0 else "Net debit", money(abs(net)), "", "Premium at entry, all legs"),
             ("Bars", str(len(g)), "", f"{g['ts'].dt.date.nunique()} trading day(s)"),
             ("API calls", calls, "", "Cached bars are free")]
