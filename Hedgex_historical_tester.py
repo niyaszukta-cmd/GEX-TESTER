@@ -53,9 +53,10 @@ IST = pytz.timezone("Asia/Kolkata")
 # ============================================================================
 SYMBOLS = {
     # security_id from Dhan scrip master, lot size and strike gap
-    "NIFTY":     {"id": 13, "lot": 75, "step": 50,  "weekly": True,  "base": 25800},
-    "BANKNIFTY": {"id": 25, "lot": 30, "step": 100, "weekly": False, "base": 58000},
-    "FINNIFTY":  {"id": 27, "lot": 65, "step": 50,  "weekly": False, "base": 27500},
+    "NIFTY":     {"id": 13, "lot": 65, "step": 50,  "weekly": True,  "base": 25800, "seg": "NSE_FNO"},
+    "BANKNIFTY": {"id": 25, "lot": 30, "step": 100, "weekly": False, "base": 58000, "seg": "NSE_FNO"},
+    "FINNIFTY":  {"id": 27, "lot": 65, "step": 50,  "weekly": False, "base": 27500, "seg": "NSE_FNO"},
+    "SENSEX":    {"id": 51, "lot": 20, "step": 100, "weekly": True,  "base": 85000, "seg": "BSE_FNO"},
 }
 # NSE moved index expiries from Thursday to Tuesday. Change here if you need
 # a different switch date for older back tests.
@@ -287,7 +288,7 @@ def dhan_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
     Raises RuntimeError for problems that should not be cached (auth, rate limit, network).
     """
     cfg = SYMBOLS[symbol]
-    payload = {"exchangeSegment": "NSE_FNO", "interval": interval, "securityId": cfg["id"],
+    payload = {"exchangeSegment": cfg["seg"], "interval": interval, "securityId": cfg["id"],
                "instrument": "OPTIDX", "expiryFlag": flag, "expiryCode": code,
                "strike": strike, "drvOptionType": opt,
                "requiredData": ["open", "high", "low", "close", "volume", "oi", "iv", "strike", "spot"],
@@ -334,8 +335,13 @@ def dhan_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
 # ============================================================================
 # EXPIRY CALENDAR
 # ============================================================================
-def expiry_weekday(d: date) -> int:
-    return 1 if d >= EXPIRY_ERA_CUTOFF else 3   # Tuesday after the switch, else Thursday
+def expiry_weekday(d: date, symbol: str = "NIFTY") -> int:
+    """Weekday (Mon=0) on which `symbol` expires, as of date d. Change here for other eras."""
+    if symbol == "SENSEX":          # BSE: Friday, then Tuesday, then Thursday
+        if d >= date(2025, 9, 1):
+            return 3
+        return 1 if d >= date(2025, 1, 1) else 4
+    return 1 if d >= EXPIRY_ERA_CUTOFF else 3   # NSE: Tuesday after the switch, else Thursday
 
 
 def _last_weekday(y: int, m: int, wd: int) -> date:
@@ -345,12 +351,12 @@ def _last_weekday(y: int, m: int, wd: int) -> date:
     return last
 
 
-def expiry_list(flag: str, d: date, n: int = 6) -> List[date]:
+def expiry_list(flag: str, d: date, n: int = 6, symbol: str = "NIFTY") -> List[date]:
     """The next n expiries on or after d, as Dhan counts them (code 1 is the first)."""
     out: List[date] = []
     if flag == "WEEK":
         e = d
-        while e.weekday() != expiry_weekday(e):
+        while e.weekday() != expiry_weekday(e, symbol):
             e += timedelta(days=1)
         while len(out) < n:
             out.append(e)
@@ -358,16 +364,16 @@ def expiry_list(flag: str, d: date, n: int = 6) -> List[date]:
     else:
         y, m = d.year, d.month
         while len(out) < n:
-            e = _last_weekday(y, m, expiry_weekday(date(y, m, 1)))
+            e = _last_weekday(y, m, expiry_weekday(date(y, m, 28), symbol))
             if e >= d:
                 out.append(e)
             y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     return out
 
 
-def code_for_day(flag: str, day: date, expiry: date) -> Optional[int]:
+def code_for_day(flag: str, day: date, expiry: date, symbol: str = "NIFTY") -> Optional[int]:
     """Dhan expiryCode that points at `expiry` when queried for `day`."""
-    lst = expiry_list(flag, day, n=8)
+    lst = expiry_list(flag, day, n=8, symbol=symbol)
     for i, e in enumerate(lst):
         if abs((e - expiry).days) <= 3:    # tolerates holiday-shifted expiry dates
             return i + 1
@@ -425,7 +431,7 @@ def sim_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
     off = 0 if strike == "ATM" else int(strike.replace("ATM", ""))
     if abs(off) > SIM_MAX_OFFSET:
         return {}
-    exp = expiry_list(flag, d)[code - 1]
+    exp = expiry_list(flag, d, symbol=symbol)[code - 1]
     exp_dt = datetime.combine(exp, dtime(15, 30))
     path, ivd = _sim_day(symbol, d)
     iv_min = int(interval) if interval.isdigit() else 375
@@ -501,7 +507,7 @@ def resolve_expiry(symbol: str, token: str, custom: Optional[date], entry: date)
         return ("WEEK" if SYMBOLS[symbol]["weekly"] else "MONTH"), (custom or entry)
     kind, n = token.split()
     flag = "WEEK" if kind == "Weekly" else "MONTH"
-    return flag, expiry_list(flag, entry)[int(n) - 1]
+    return flag, expiry_list(flag, entry, symbol=symbol)[int(n) - 1]
 
 
 # ============================================================================
@@ -519,7 +525,7 @@ def _bs_est(opt: str, S: float, K: float, T: float, iv: float) -> float:
 def run_replay(cfg: dict, specs: List[dict], log) -> dict:
     sym = cfg["symbol"]
     sc = SYMBOLS[sym]
-    step, lot = sc["step"], sc["lot"]
+    step, lot = sc["step"], int(cfg.get("lot") or sc["lot"])
     interval, src, fill = cfg["interval"], cfg["source"], cfg["fill"]
     entry_dt = datetime.combine(cfg["entry_date"], cfg["entry_time"])
     exit_dt = datetime.combine(cfg["exit_date"], cfg["exit_time"])
@@ -554,7 +560,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         for d in days:
             if d > L["expiry"]:
                 continue
-            code_d = code_for_day(L["flag"], d, L["expiry"])
+            code_d = code_for_day(L["flag"], d, L["expiry"], sym)
             if code_d is None:
                 skipped.add(f"{d:%d %b} (expiry not found)")
                 continue
@@ -581,6 +587,11 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         row = f0[f0["ts"] == t0]
         row = row.iloc[0] if len(row) else f0.iloc[0]
         atm = int(row["strike"])
+        up = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), "ATM+1", "CALL", interval,
+                                   L["flag"], code0), "CALL")
+        up = up[up["ts"] == row["ts"]]
+        if len(up) and int(up.iloc[0]["strike"]) > atm:
+            step = int(up.iloc[0]["strike"]) - atm      # real strike gap reported by Dhan
         L["atm_entry"] = atm
         if L["mode"] == "ATM offset":
             off = int(round(L["val"]))
@@ -1173,7 +1184,9 @@ with st.sidebar:
     st.subheader("1. Underlying")
     symbol = st.selectbox("Underlying", list(SYMBOLS), key="symbol", label_visibility="collapsed")
     if not SYMBOLS[symbol]["weekly"]:
-        st.caption("Weekly expiries are available for NIFTY only.")
+        st.caption("Weekly expiries are available for NIFTY and SENSEX only.")
+    lot = st.number_input("Lot size (qty per lot)", min_value=1, step=1, value=SYMBOLS[symbol]["lot"],
+                          key=f"lot_{symbol}", help="Change this if the exchange revises the lot size.")
 
     st.subheader("2. Entry and exit")
     c1, c2 = st.columns(2)
@@ -1197,7 +1210,7 @@ with st.sidebar:
 
 if go_btn:
     cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
-               interval=interval, fill=fill, source=source, estimate=estimate)
+               interval=interval, fill=fill, source=source, estimate=estimate, lot=int(lot))
     status = st.status("Fetching data", expanded=True)
     try:
         R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
