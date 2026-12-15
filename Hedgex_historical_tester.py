@@ -60,7 +60,8 @@ SYMBOLS = {
 # NSE moved index expiries from Thursday to Tuesday. Change here if you need
 # a different switch date for older back tests.
 EXPIRY_ERA_CUTOFF = date(2025, 9, 1)
-MAX_OFFSET = 10              # Dhan serves ATM-10 .. ATM+10 for index options
+MAX_OFFSET = 25              # farthest strike offset we ask Dhan for (it may return less, handled below)
+SIM_MAX_OFFSET = 10          # the simulated source mimics a narrower band, to exercise the fallback
 DHAN_MIN_INTERVAL = 0.25     # about 4 calls per second, inside the 5/s Data API limit
 TOKEN_REFRESH_MARGIN = timedelta(hours=2)
 TOKEN_COOLDOWN_SEC = 60
@@ -367,7 +368,10 @@ def expiry_list(flag: str, d: date, n: int = 6) -> List[date]:
 def code_for_day(flag: str, day: date, expiry: date) -> Optional[int]:
     """Dhan expiryCode that points at `expiry` when queried for `day`."""
     lst = expiry_list(flag, day, n=8)
-    return lst.index(expiry) + 1 if expiry in lst else None
+    for i, e in enumerate(lst):
+        if abs((e - expiry).days) <= 3:    # tolerates holiday-shifted expiry dates
+            return i + 1
+    return None
 
 
 # ============================================================================
@@ -419,7 +423,7 @@ def sim_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
     cfg = SYMBOLS[symbol]
     step = cfg["step"]
     off = 0 if strike == "ATM" else int(strike.replace("ATM", ""))
-    if abs(off) > MAX_OFFSET:
+    if abs(off) > SIM_MAX_OFFSET:
         return {}
     exp = expiry_list(flag, d)[code - 1]
     exp_dt = datetime.combine(exp, dtime(15, 30))
@@ -463,7 +467,7 @@ def to_frame(data: dict, opt: str) -> pd.DataFrame:
     side = "ce" if opt == "CALL" else "pe"
     d = (data or {}).get(side) or {}
     ts = d.get("timestamp") or []
-    cols = ["ts", "spot", "strike", "open", "close"]
+    cols = ["ts", "spot", "strike", "open", "close", "iv"]
     if not ts:
         return pd.DataFrame(columns=cols)
     n = len(ts)
@@ -473,7 +477,8 @@ def to_frame(data: dict, opt: str) -> pd.DataFrame:
         return (a + [np.nan] * n)[:n]
     df = pd.DataFrame({
         "ts": pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST).tz_localize(None),
-        "spot": arr("spot"), "strike": arr("strike"), "open": arr("open"), "close": arr("close"),
+        "spot": arr("spot"), "strike": arr("strike"), "open": arr("open"),
+        "close": arr("close"), "iv": arr("iv"),
     })
     return df.dropna(subset=["strike"]).assign(strike=lambda x: x["strike"].astype(int))
 
@@ -483,268 +488,677 @@ def strike_str(off: int) -> str:
 
 
 # ============================================================================
+# LEG EXPIRY HELPERS
+# ============================================================================
+def expiry_options(symbol: str) -> List[str]:
+    opts = ["Weekly 1", "Weekly 2", "Weekly 3"] if SYMBOLS[symbol]["weekly"] else []
+    return opts + ["Monthly 1", "Monthly 2", "Monthly 3", "Custom date"]
+
+
+def resolve_expiry(symbol: str, token: str, custom: Optional[date], entry: date) -> Tuple[str, date]:
+    """(expiryFlag, expiry date) for a leg's expiry choice."""
+    if token == "Custom date":
+        return ("WEEK" if SYMBOLS[symbol]["weekly"] else "MONTH"), (custom or entry)
+    kind, n = token.split()
+    flag = "WEEK" if kind == "Weekly" else "MONTH"
+    return flag, expiry_list(flag, entry)[int(n) - 1]
+
+
+# ============================================================================
 # REPLAY ENGINE
 # ============================================================================
 class ReplayError(Exception):
     pass
 
 
-def run_replay(cfg: dict, legs: pd.DataFrame, log) -> dict:
+def _bs_est(opt: str, S: float, K: float, T: float, iv: float) -> float:
+    sig = iv / 100 if iv > 1 else iv
+    return max(0.05, _bs("CALL" if opt == "CALL" else "PUT", S, K, T, max(sig, 0.05)))
+
+
+def run_replay(cfg: dict, specs: List[dict], log) -> dict:
     sym = cfg["symbol"]
     sc = SYMBOLS[sym]
     step, lot = sc["step"], sc["lot"]
-    flag, interval, src, fill = cfg["flag"], cfg["interval"], cfg["source"], cfg["fill"]
+    interval, src, fill = cfg["interval"], cfg["source"], cfg["fill"]
     entry_dt = datetime.combine(cfg["entry_date"], cfg["entry_time"])
     exit_dt = datetime.combine(cfg["exit_date"], cfg["exit_time"])
     if exit_dt <= entry_dt:
         raise ReplayError("Exit must be later than entry.")
     if cfg["entry_date"].weekday() >= 5 or cfg["exit_date"].weekday() >= 5:
         raise ReplayError("Entry and exit dates must be trading days.")
+    if not specs:
+        raise ReplayError("Add at least one leg.")
 
-    expiry = cfg["expiry_override"] or expiry_list(flag, cfg["entry_date"])[cfg["code"] - 1]
-    if expiry < cfg["entry_date"]:
-        raise ReplayError(f"Expiry {expiry} is before the entry date.")
-    capped = False
-    exp_close = datetime.combine(expiry, dtime(15, 30))
-    if exit_dt > exp_close:
-        exit_dt, capped = exp_close, True
-
+    legs = []
+    for i, s in enumerate(specs):
+        flag, expiry = resolve_expiry(sym, s["exp"], s.get("cdate"), cfg["entry_date"])
+        if expiry < cfg["entry_date"]:
+            raise ReplayError(f"Leg {i + 1}: expiry {expiry:%d %b %Y} is before the entry date.")
+        legs.append(dict(i=i, act=s["act"], type=s["type"], opt="CALL" if s["type"] == "CE" else "PUT",
+                         mode=s["mode"], val=float(s["val"]), lots=int(s["lots"]), flag=flag, expiry=expiry,
+                         exp_close=datetime.combine(expiry, dtime(15, 30))))
+    last_exp = max(L["exp_close"] for L in legs)
+    capped = exit_dt > last_exp
+    exit_eff = min(exit_dt, last_exp)
     calls0 = _net_store()["calls"]
 
-    # 1) ATM call bars for each day give spot, the ATM strike per bar and the time grid
-    days = [cfg["entry_date"] + timedelta(days=i)
-            for i in range((exit_dt.date() - cfg["entry_date"]).days + 1)]
+    # 1) ATM call bars per leg and day: spot, ATM strike per bar, time grid, IV
+    days = [cfg["entry_date"] + timedelta(days=k) for k in range((exit_eff.date() - cfg["entry_date"]).days + 1)]
     days = [d for d in days if d.weekday() < 5]
-    frames: Dict[date, Tuple[int, pd.DataFrame]] = {}
-    skipped = []
-    for d in days:
-        code_d = code_for_day(flag, d, expiry)
-        if code_d is None:
-            skipped.append(f"{d} (expiry already passed)")
-            continue
-        log(f"{d}: fetching ATM bars")
-        df = to_frame(fetch_cached(src, sym, d.isoformat(), "ATM", "CALL", interval, flag, code_d), "CALL")
-        if df.empty:
-            skipped.append(f"{d} (no data, holiday?)")
-            continue
-        df = df[(df["ts"] >= entry_dt) & (df["ts"] <= exit_dt)].reset_index(drop=True)
-        if len(df):
-            frames[d] = (code_d, df)
-    if cfg["entry_date"] not in frames:
-        raise ReplayError("No bars on the entry date at or after the entry time. Check the date, the time and the interval.")
-    grid = pd.concat([f for _, f in frames.values()]).sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
+    skipped = set()
+    for L in legs:
+        L["end_dt"] = min(exit_eff, L["exp_close"])
+        L["expired"] = L["end_dt"] == L["exp_close"]
+        L["frames"] = {}
+        for d in days:
+            if d > L["expiry"]:
+                continue
+            code_d = code_for_day(L["flag"], d, L["expiry"])
+            if code_d is None:
+                skipped.add(f"{d:%d %b} (expiry not found)")
+                continue
+            log(f"Leg {L['i'] + 1}: ATM bars for {d:%d %b}")
+            df = to_frame(fetch_cached(src, sym, d.isoformat(), "ATM", "CALL", interval, L["flag"], code_d), "CALL")
+            if df.empty:
+                skipped.add(f"{d:%d %b} (no data, holiday?)")
+                continue
+            df = df[(df["ts"] >= entry_dt) & (df["ts"] <= L["end_dt"])].reset_index(drop=True)
+            if len(df):
+                L["frames"][d] = (code_d, df)
+        if cfg["entry_date"] not in L["frames"]:
+            raise ReplayError(f"Leg {L['i'] + 1}: no bars on the entry date at or after the entry time. "
+                              "Check the date, the time and the interval.")
+    grid = (pd.concat([f[["ts", "spot"]] for L in legs for _, f in L["frames"].values()])
+            .sort_values("ts").drop_duplicates("ts").reset_index(drop=True))
     if len(grid) < 2:
         raise ReplayError("Fewer than two bars between entry and exit. Widen the window.")
-    entry_bar = grid.iloc[0]
-    atm_entry = int(entry_bar["strike"])
+    t0 = grid.iloc[0]["ts"]
 
     # 2) resolve each leg to an absolute strike at the entry bar
-    resolved = []
-    for i, row in legs.reset_index(drop=True).iterrows():
-        opt = "CALL" if row["Type"] == "CE" else "PE"
-        mode, val = row["Selection"], float(row["Value"])
-        if mode == "ATM offset":
-            K = atm_entry + int(round(val)) * step
-            label = strike_str(int(round(val)))
-        elif mode == "Fixed strike":
-            K = int(round(val / step)) * step
-            label = f"{K}"
-        else:   # closest premium
-            log(f"Leg {i + 1}: scanning strikes for premium near {val:g}")
+    for L in legs:
+        code0, f0 = L["frames"][cfg["entry_date"]]
+        row = f0[f0["ts"] == t0]
+        row = row.iloc[0] if len(row) else f0.iloc[0]
+        atm = int(row["strike"])
+        L["atm_entry"] = atm
+        if L["mode"] == "ATM offset":
+            off = int(round(L["val"]))
+            L["K"], L["sel"] = atm + off * step, strike_str(off)
+        elif L["mode"] == "Fixed strike":
+            L["K"] = int(round(L["val"] / step)) * step
+            L["sel"] = "fixed"
+        else:
+            log(f"Leg {L['i'] + 1}: scanning strikes for a premium near {L['val']:g}")
             best = None
-            code0 = frames[cfg["entry_date"]][0]
             for off in range(-MAX_OFFSET, MAX_OFFSET + 1):
-                f = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), strike_str(off), opt,
-                                          interval, flag, code0), opt)
-                f = f[f["ts"] == entry_bar["ts"]]
+                f = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), strike_str(off), L["opt"],
+                                          interval, L["flag"], code0), L["opt"])
+                f = f[f["ts"] == t0]
                 if len(f):
                     p = float(f.iloc[0][fill])
-                    if best is None or abs(p - val) < abs(best[1] - val):
+                    if best is None or abs(p - L["val"]) < abs(best[1] - L["val"]):
                         best = (int(f.iloc[0]["strike"]), p)
             if best is None:
-                raise ReplayError(f"Leg {i + 1}: no strike returned prices at the entry bar.")
-            K, label = best[0], f"~{val:g}"
-        resolved.append({"i": i, "act": row["Action"], "opt": opt, "type": row["Type"], "K": int(K),
-                         "lots": int(row["Lots"]), "sel": label})
+                raise ReplayError(f"Leg {L['i'] + 1}: no strike returned prices at the entry bar.")
+            L["K"], L["sel"] = best[0], f"~{L['val']:g}"
 
-    # 3) price series for each leg: pull exactly the rolling offsets that cover the strike each day
-    price = {}
-    missing = {}
-    for L in resolved:
+    # 3) price series per leg
+    ts_arr = grid["ts"]
+    for L in legs:
         parts = []
-        for d, (code_d, atm_df) in frames.items():
-            offs = sorted(set(((L["K"] - atm_df["strike"]) / step).round().astype(int)))
+        for d, (code_d, atm_df) in L["frames"].items():
+            offs = sorted(set(((L["K"] - atm_df["strike"]) / step).round().astype(int)), key=abs)
+            dead = {1: None, -1: None}     # nearest offset Dhan returned nothing for, per side
             for off in offs:
-                if abs(off) > MAX_OFFSET:
+                sg = 1 if off > 0 else -1
+                if abs(off) > MAX_OFFSET or (off != 0 and dead[sg] is not None and abs(off) >= dead[sg]):
                     continue
-                log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d} {strike_str(off)}")
+                log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)}")
                 f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
-                                          interval, flag, code_d), L["opt"])
+                                          interval, L["flag"], code_d), L["opt"])
+                if f.empty:
+                    if off != 0:
+                        dead[sg] = abs(off)      # farther strikes on this side will be empty too
+                    continue
                 f = f[f["strike"] == L["K"]]
                 if len(f):
-                    parts.append(f[["ts", fill]])
-        if not parts:
-            raise ReplayError(f"No price data for leg {L['i'] + 1} ({L['K']} {L['type']}). "
-                              f"The strike may be outside ATM±{MAX_OFFSET} on some days.")
-        s = pd.concat(parts).drop_duplicates("ts").set_index("ts")[fill]
-        full = s.reindex(grid["ts"])
-        missing[L["i"]] = int(full.isna().sum())
-        price[L["i"]] = full.ffill().bfill().to_numpy(dtype=float)
+                    parts.append(f[["ts", "open", "close"]])
+        data = (pd.concat(parts).drop_duplicates("ts").set_index("ts") if parts
+                else pd.DataFrame(columns=["open", "close"], dtype=float))
+        p = np.array(data[fill].reindex(ts_arr), dtype=float) if len(data) else np.full(len(grid), np.nan)
+        pc = np.array(data["close"].reindex(ts_arr), dtype=float) if len(data) else np.full(len(grid), np.nan)
+        iv_all = pd.concat([f["ts"].to_frame().assign(iv=f["iv"]) for _, f in L["frames"].values()]) \
+            .drop_duplicates("ts").set_index("ts")["iv"].reindex(ts_arr).ffill().bfill().to_numpy(dtype=float, copy=True)
+        valid = (ts_arr <= L["end_dt"]).to_numpy()
+        end_idx = int(valid.sum() - 1)
+        miss = np.isnan(p) & valid
+        est = np.zeros(len(grid), dtype=bool)
+        L["missing"] = int(miss.sum())
+        if miss.any():
+            if cfg["estimate"]:
+                for j in np.where(miss)[0]:
+                    T = max(0.0, (L["exp_close"] - ts_arr.iloc[j]).total_seconds() / (365 * 86400))
+                    if np.isfinite(iv_all[j]):
+                        p[j] = _bs_est(L["opt"], float(grid.iloc[j]["spot"]), L["K"], T, float(iv_all[j]))
+                        est[j] = True
+            else:
+                p[miss] = np.nan
+        if L["expired"] and end_idx >= 0 and np.isfinite(pc[end_idx]):
+            p[end_idx], est[end_idx] = pc[end_idx], False   # settlement uses the last bar close
+        p[~valid] = np.nan
+        p = pd.Series(p).ffill().bfill().to_numpy(copy=True)
+        if not np.isfinite(p).all():
+            raise ReplayError(f"No price data for leg {L['i'] + 1} ({L['K']} {L['type']}).")
+        L.update(prices=p, est=est, end_idx=end_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
+                 name=f"{sym} {L['K']} {L['type']} {L['expiry']:%d %b}", frames=None)
 
-    # 4) P&L path
-    for L in resolved:
-        L["qty"] = L["lots"] * lot
-        L["sign"] = 1 if L["act"] == "BUY" else -1
-        L["prices"] = price[L["i"]]
-        L["name"] = f"{sym} {L['K']} {L['type']} {expiry.strftime('%d %b')}"
     pnl = np.zeros(len(grid))
-    for L in resolved:
+    for L in legs:
         pnl += L["sign"] * (L["prices"] - L["prices"][0]) * L["qty"]
-
-    return {"cfg": cfg, "grid": grid, "legs": resolved, "pnl": pnl, "expiry": expiry, "capped": capped,
-            "skipped": skipped, "missing": missing, "calls": _net_store()["calls"] - calls0 if src == "live" else 0,
-            "atm_entry": atm_entry}
+    return {"cfg": cfg, "grid": grid, "legs": legs, "pnl": pnl, "capped": capped, "skipped": sorted(skipped),
+            "calls": (_net_store()["calls"] - calls0) if src == "live" else None,
+            "est_total": int(np.any([L["est"] for L in legs], axis=0).sum())}
 
 
 # ============================================================================
-# RESULT TABLES AND CHARTS
+# FORMAT HELPERS
 # ============================================================================
-def money(v: float) -> str:
-    # Indian digit grouping
+def money(v: float, sign: bool = False) -> str:
     n = f"{int(round(abs(v)))}"
     if len(n) > 3:
-        head, tail = n[:-3], n[-3:]
-        parts = []
+        head, tail, parts = n[:-3], n[-3:], []
         while len(head) > 2:
-            parts.insert(0, head[-2:]); head = head[:-2]
+            parts.insert(0, head[-2:])
+            head = head[:-2]
         if head:
             parts.insert(0, head)
-        s = ",".join(parts + [tail])
-    else:
-        s = n
-    return ("-" if v < 0 else "") + "₹" + s
+        n = ",".join(parts + [tail])
+    pre = "-" if v < 0 else ("+" if sign and v > 0 else "")
+    return f"{pre}₹{n}"
 
 
-def fills_table(R: dict) -> pd.DataFrame:
+def cls(v: float) -> str:
+    return "pos" if v > 0 else ("neg" if v < 0 else "flat")
+
+
+def fmt_ts(t) -> str:
+    return f"{t:%d %b %H:%M}"
+
+
+def esc(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def html_table(headers: List[str], rows: List[List[str]], align: Optional[List[str]] = None) -> str:
+    align = align or ["l"] * len(headers)
+    th = "".join(f'<th class="{a}">{h}</th>' for h, a in zip(headers, align))
+    body = "".join("<tr>" + "".join(f'<td class="{a}">{c}</td>' for c, a in zip(r, align)) + "</tr>" for r in rows)
+    return f'<div class="hx-tablewrap"><table class="hx-table"><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def badge(act: str) -> str:
+    return f'<span class="hx-badge {act.lower()}">{act}</span>'
+
+
+def sparkline(vals, w=240, h=56) -> str:
+    v = np.asarray(vals, dtype=float)
+    if len(v) > 140:
+        v = v[np.linspace(0, len(v) - 1, 140).astype(int)]
+    lo, hi = min(v.min(), 0), max(v.max(), 0)
+    rng = (hi - lo) or 1.0
+    xs = np.linspace(2, w - 2, len(v))
+    ys = h - 4 - (v - lo) / rng * (h - 8)
+    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
+    zero = h - 4 - (0 - lo) / rng * (h - 8)
+    col = "var(--hx-pos)" if v[-1] >= 0 else "var(--hx-neg)"
+    return (f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" preserveAspectRatio="none" aria-hidden="true">'
+            f'<line x1="0" x2="{w}" y1="{zero:.1f}" y2="{zero:.1f}" stroke="var(--hx-line)" stroke-dasharray="3 3"/>'
+            f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round"/></svg>')
+
+
+# ============================================================================
+# RESULT BLOCKS
+# ============================================================================
+def render_header(R: dict):
+    c, g = R["cfg"], R["grid"]
+    chips = [f'<span class="hx-chip strong">{c["symbol"]}</span>',
+             f'<span class="hx-chip">{fmt_ts(g.iloc[0]["ts"])} → {fmt_ts(g.iloc[-1]["ts"])}</span>',
+             f'<span class="hx-chip">{c["interval"]} min bars</span>',
+             f'<span class="hx-chip">Fill: {c["fill"]}</span>',
+             f'<span class="hx-chip {"live" if c["source"] == "live" else "sim"}">'
+             f'{"Dhan live data" if c["source"] == "live" else "Simulated data"}</span>']
+    st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
+
+
+def render_hero(R: dict):
+    pnl = R["pnl"]
     g = R["grid"]
-    t0, t1 = g.iloc[0]["ts"], g.iloc[-1]["ts"]
+    peak, dd = -1e18, 0.0
+    for v in pnl:
+        peak = max(peak, v)
+        dd = min(dd, v - peak)
+    net = sum(-L["sign"] * L["prices"][0] * L["qty"] for L in R["legs"])
+    calls = "n/a" if R["calls"] is None else str(R["calls"])
+    kpis = [("Best point", money(pnl.max(), True), cls(pnl.max()), "Highest P&L during the hold"),
+            ("Worst point", money(pnl.min(), True), cls(pnl.min()), "Lowest P&L during the hold"),
+            ("Max drawdown", money(dd), cls(dd), "Largest fall from a peak"),
+            ("Net credit" if net >= 0 else "Net debit", money(abs(net)), "", "Premium at entry, all legs"),
+            ("Bars", str(len(g)), "", f"{g['ts'].dt.date.nunique()} trading day(s)"),
+            ("API calls", calls, "", "Cached bars are free")]
+    cards = "".join(f'<div class="hx-kpi"><div class="k">{k}</div><div class="v {c}">{v}</div><div class="s">{s}</div></div>'
+                    for k, v, c, s in kpis)
+    final = pnl[-1]
+    st.markdown(
+        f'<div class="hx-hero"><div class="hx-main {cls(final)}">'
+        f'<div class="k">Net P&amp;L</div><div class="big {cls(final)}">{money(final, True)}</div>'
+        f'<div class="spark">{sparkline(pnl)}</div></div>'
+        f'<div class="hx-kpis">{cards}</div></div>', unsafe_allow_html=True)
+
+
+def render_legs(R: dict):
+    out = []
+    mx = max(abs(L["sign"] * (L["prices"][-1] - L["prices"][0]) * L["qty"]) for L in R["legs"]) or 1.0
+    for L in R["legs"]:
+        pl = L["sign"] * (L["prices"][-1] - L["prices"][0]) * L["qty"]
+        w = abs(pl) / mx * 100
+        tag = '<span class="hx-mini warn">expired</span>' if L["expired"] else ""
+        est = f'<span class="hx-mini">{int(L["est"].sum())} est.</span>' if L["est"].any() else ""
+        out.append(
+            f'<div class="hx-leg {L["act"].lower()}"><div class="top">{badge(L["act"])}'
+            f'<span class="nm">{esc(L["name"])}</span>{tag}{est}</div>'
+            f'<div class="px"><span>{L["prices"][0]:,.2f}</span><span class="arr">→</span><span>{L["prices"][-1]:,.2f}</span>'
+            f'<span class="qty">{L["lots"]} lot · {L["qty"]} qty · {esc(L["sel"])}</span></div>'
+            f'<div class="pl {cls(pl)}">{money(pl, True)}</div>'
+            f'<div class="bar"><i class="{cls(pl)}" style="width:{w:.0f}%"></i></div></div>')
+    st.markdown(f'<div class="hx-legs">{"".join(out)}</div>', unsafe_allow_html=True)
+
+
+def make_chart(R: dict, mode: str) -> go.Figure:
+    g = R["grid"]
+    x = g["ts"]
+    pnl = R["pnl"]
+    fig = go.Figure()
+    if mode == "Combined P&L":
+        fig.add_trace(go.Scatter(x=x, y=np.where(pnl >= 0, pnl, 0), mode="none", fill="tozeroy",
+                                 fillcolor="rgba(22,163,122,0.18)", hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scatter(x=x, y=np.where(pnl < 0, pnl, 0), mode="none", fill="tozeroy",
+                                 fillcolor="rgba(229,72,77,0.18)", hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scatter(x=x, y=pnl, mode="lines", name="P&L", line=dict(color="#5aa2ff", width=2.2),
+                                 hovertemplate="₹%{y:,.0f}<extra>P&L</extra>"))
+        fig.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
+        i_hi, i_lo = int(np.argmax(pnl)), int(np.argmin(pnl))
+        fig.add_trace(go.Scatter(x=[x.iloc[i_hi], x.iloc[i_lo]], y=[pnl[i_hi], pnl[i_lo]], mode="markers+text",
+                                 text=["High", "Low"], textposition=["top center", "bottom center"],
+                                 marker=dict(size=8, color=["#16a37a", "#e5484d"]), showlegend=False, hoverinfo="skip"))
+        ey = [pnl[0], pnl[-1]]
+    elif mode == "Drawdown":
+        dd = pnl - np.maximum.accumulate(pnl)
+        fig.add_trace(go.Scatter(x=x, y=dd, mode="lines", fill="tozeroy", name="Drawdown",
+                                 line=dict(color="#e5484d", width=1.8), fillcolor="rgba(229,72,77,0.18)",
+                                 hovertemplate="₹%{y:,.0f}<extra>Drawdown</extra>"))
+        ey = [dd[0], dd[-1]]
+    elif mode == "Leg prices":
+        pal = ["#5aa2ff", "#f2b84b", "#a78bfa", "#2dd4bf", "#f472b6", "#a3e635", "#fb923c", "#94a3b8"]
+        for L in R["legs"]:
+            fig.add_trace(go.Scatter(x=x, y=L["prices"], mode="lines", name=f"{L['act'].lower()} {L['K']} {L['type']}",
+                                     line=dict(color=pal[L["i"] % 8], width=2),
+                                     hovertemplate="₹%{y:,.2f}<extra>" + f"{L['K']} {L['type']}" + "</extra>"))
+        ey = [R["legs"][0]["prices"][0], R["legs"][0]["prices"][-1]]
+    else:
+        fig.add_trace(go.Scatter(x=x, y=g["spot"], mode="lines", name=R["cfg"]["symbol"],
+                                 line=dict(color="#5aa2ff", width=2.2), hovertemplate="%{y:,.2f}<extra>Spot</extra>"))
+        for L in R["legs"]:
+            fig.add_hline(y=L["K"], line_dash="dot", line_color="rgba(148,163,184,0.55)",
+                          annotation_text=f"{L['K']} {L['type']}", annotation_position="right")
+        ey = [g["spot"].iloc[0], g["spot"].iloc[-1]]
+
+    fig.add_trace(go.Scatter(x=[x.iloc[0], x.iloc[-1]], y=ey, mode="markers+text", text=["Entry", "Exit"],
+                             textposition=["top right", "top left"], showlegend=False, hoverinfo="skip",
+                             marker=dict(size=11, color="#f2b84b", line=dict(color="#0b1118", width=2))))
+    # estimated stretches and day separators
+    est_any = np.any([L["est"] for L in R["legs"]], axis=0)
+    if est_any.any() and mode != "Spot":
+        idx = np.where(est_any)[0]
+        for grp in np.split(idx, np.where(np.diff(idx) > 1)[0] + 1):
+            fig.add_shape(type="rect", xref="x", yref="paper", x0=x.iloc[grp[0]], x1=x.iloc[grp[-1]], y0=0, y1=1,
+                          fillcolor="rgba(242,184,75,0.10)", line_width=0, layer="below")
+    days = g["ts"].dt.date
+    for i in range(1, len(g)):
+        if days.iloc[i] != days.iloc[i - 1]:
+            fig.add_shape(type="line", xref="x", yref="paper", x0=x.iloc[i], x1=x.iloc[i], y0=0, y1=1,
+                          line=dict(color="rgba(148,163,184,0.5)", width=1, dash="dot"))
+    present = set(days)
+    d0, d1 = min(present), max(present)
+    gaps = [(d0 + timedelta(days=k)).isoformat() for k in range((d1 - d0).days + 1)
+            if (d0 + timedelta(days=k)) not in present and (d0 + timedelta(days=k)).weekday() < 5]
+    breaks = [dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")]
+    if gaps:
+        breaks.append(dict(values=gaps))
+    fig.update_xaxes(rangebreaks=breaks, showgrid=False, tickformat="%d %b\n%H:%M", showspikes=True,
+                     spikemode="across", spikethickness=1, spikecolor="rgba(148,163,184,0.6)", spikedash="dot")
+    fig.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False,
+                     tickprefix="₹" if mode in ("Combined P&L", "Drawdown", "Leg prices") else "")
+    fig.update_layout(height=400, margin=dict(l=8, r=8, t=24, b=8), hovermode="x unified",
+                      legend=dict(orientation="h", y=1.1, x=0), font=dict(family="IBM Plex Sans, sans-serif", size=12))
+    return fig
+
+
+def payoff_figure(R: dict):
+    exps = {L["expiry"] for L in R["legs"]}
+    if len(exps) > 1:
+        return None, None
+    s0 = float(R["grid"]["spot"].iloc[0])
+    s1 = float(R["grid"]["spot"].iloc[-1])
+    xs = np.linspace(s0 * 0.93, s0 * 1.07, 561)
+    tot = np.zeros_like(xs)
+    for L in R["legs"]:
+        intr = np.maximum(xs - L["K"], 0) if L["type"] == "CE" else np.maximum(L["K"] - xs, 0)
+        tot += L["sign"] * (intr - L["prices"][0]) * L["qty"]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=xs, y=np.where(tot >= 0, tot, 0), mode="none", fill="tozeroy",
+                             fillcolor="rgba(22,163,122,0.2)", hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=xs, y=np.where(tot < 0, tot, 0), mode="none", fill="tozeroy",
+                             fillcolor="rgba(229,72,77,0.2)", hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=xs, y=tot, mode="lines", line=dict(color="#5aa2ff", width=2.2),
+                             hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra>At expiry</extra>", showlegend=False))
+    fig.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
+    for v, lab in ((s0, "Entry spot"), (s1, "Exit spot")):
+        fig.add_vline(x=v, line_dash="dot", line_color="#f2b84b", annotation_text=lab, annotation_position="top")
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False, tickprefix="₹")
+    fig.update_layout(height=380, margin=dict(l=8, r=8, t=24, b=8), font=dict(family="IBM Plex Sans, sans-serif", size=12))
+    sgn = np.sign(tot)
+    be = [float(xs[i] - tot[i] * (xs[i + 1] - xs[i]) / (tot[i + 1] - tot[i]))
+          for i in range(len(xs) - 1) if sgn[i] != sgn[i + 1] and tot[i + 1] != tot[i]]
+    return fig, {"max": float(tot.max()), "min": float(tot.min()), "be": be, "edge": (float(tot[0]), float(tot[-1]))}
+
+
+def fills_rows(R: dict):
+    g = R["grid"]
     rows = []
     for L in R["legs"]:
-        rows.append({"Date": t0.strftime("%Y-%m-%d"), "Time": t0.strftime("%H:%M"), "Event": "Entry",
-                     "Action": L["act"], "Instrument": L["name"], "Selection": L["sel"],
-                     "Qty": L["qty"], "Price": round(L["prices"][0], 2)})
-        rows.append({"Date": t1.strftime("%Y-%m-%d"), "Time": t1.strftime("%H:%M"), "Event": "Exit",
-                     "Action": "SELL" if L["act"] == "BUY" else "BUY", "Instrument": L["name"],
-                     "Selection": L["sel"], "Qty": L["qty"], "Price": round(L["prices"][-1], 2)})
-    df = pd.DataFrame(rows)
-    df["Value"] = (df["Price"] * df["Qty"]).round(0)
-    df["_o"] = (df["Event"] == "Exit").astype(int)
-    return df.sort_values(["Date", "Time", "_o"]).drop(columns="_o").reset_index(drop=True)
+        t0 = g.iloc[0]["ts"]
+        t1 = g.iloc[L["end_idx"]]["ts"]
+        rows.append((t0, 0, L, "Entry", L["act"], L["prices"][0], bool(L["est"][0])))
+        rows.append((t1, 1, L, "Expiry" if L["expired"] else "Exit", "SELL" if L["act"] == "BUY" else "BUY",
+                     L["prices"][L["end_idx"]], bool(L["est"][L["end_idx"]])))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]["i"]))
+    return rows
 
 
-def leg_pnl_table(R: dict) -> pd.DataFrame:
-    return pd.DataFrame([{
-        "Action": L["act"], "Instrument": L["name"], "Selection": L["sel"], "Lots": L["lots"],
-        "Entry": round(L["prices"][0], 2), "Exit": round(L["prices"][-1], 2),
-        "P&L (₹)": round(L["sign"] * (L["prices"][-1] - L["prices"][0]) * L["qty"], 0)} for L in R["legs"]])
+def fills_dataframe(R: dict) -> pd.DataFrame:
+    return pd.DataFrame([{"Date": f"{t:%Y-%m-%d}", "Time": f"{t:%H:%M}", "Event": ev, "Action": act,
+                          "Instrument": L["name"], "Selection": L["sel"], "Qty": L["qty"], "Price": round(px, 2),
+                          "Estimated": est} for t, _, L, ev, act, px, est in fills_rows(R)])
 
 
-def daily_table(R: dict) -> pd.DataFrame:
+def render_fills(R: dict):
+    rows = []
+    for t, _, L, ev, act, px, est in fills_rows(R):
+        rows.append([f"{t:%d %b %Y}", f"{t:%H:%M}", f'<span class="hx-ev {ev.lower()}">{ev}</span>', badge(act),
+                     esc(L["name"]), esc(L["sel"]), f"{L['qty']:,}", f"{px:,.2f}{'*' if est else ''}",
+                     money(px * L["qty"])])
+    st.markdown(html_table(["Date", "Time", "Event", "Action", "Instrument", "Selection", "Qty", "Price", "Value"], rows,
+                           ["l", "l", "l", "l", "l", "l", "r", "r", "r"]), unsafe_allow_html=True)
+    if any(r[6] for r in fills_rows(R)):
+        st.caption("* Price estimated with Black-Scholes because Dhan does not serve that strike on this bar.")
+    lr = []
+    for L in R["legs"]:
+        pl = L["sign"] * (L["prices"][L["end_idx"]] - L["prices"][0]) * L["qty"]
+        lr.append([badge(L["act"]), esc(L["name"]), f"{L['lots']}", f"{L['prices'][0]:,.2f}",
+                   f"{L['prices'][L['end_idx']]:,.2f}", f'<span class="{cls(pl)}">{money(pl, True)}</span>'])
+    st.markdown("<div style='height:10px'></div>" + html_table(
+        ["Leg", "Instrument", "Lots", "Entry", "Exit", "P&L"], lr, ["l", "l", "r", "r", "r", "r"]), unsafe_allow_html=True)
+
+
+def render_daily(R: dict):
     g = R["grid"].copy()
     g["pnl"] = R["pnl"]
     g["day"] = g["ts"].dt.date
     rows, prev = [], 0.0
     for d, x in g.groupby("day"):
         close = float(x["pnl"].iloc[-1])
-        rows.append({"Date": d, "Bars": len(x), "Spot open": round(x["spot"].iloc[0], 2),
-                     "Spot close": round(x["spot"].iloc[-1], 2), "P&L high": round(x["pnl"].max(), 0),
-                     "P&L low": round(x["pnl"].min(), 0), "P&L close": round(close, 0),
-                     "Day change": round(close - prev, 0)})
+        ch = close - prev
         prev = close
-    return pd.DataFrame(rows)
+        rows.append([f"{d:%a %d %b}", str(len(x)), f"{x['spot'].iloc[0]:,.2f}", f"{x['spot'].iloc[-1]:,.2f}",
+                     money(x["pnl"].max()), money(x["pnl"].min()),
+                     f'<span class="{cls(close)}">{money(close, True)}</span>',
+                     f'<span class="{cls(ch)}">{money(ch, True)}</span>'])
+    st.markdown(html_table(["Date", "Bars", "Spot open", "Spot close", "P&L high", "P&L low", "P&L close", "Day change"],
+                           rows, ["l", "r", "r", "r", "r", "r", "r", "r"]), unsafe_allow_html=True)
 
 
-def bars_table(R: dict) -> pd.DataFrame:
+def bars_dataframe(R: dict) -> pd.DataFrame:
     df = pd.DataFrame({"Time": R["grid"]["ts"], "Spot": R["grid"]["spot"].round(2)})
     for L in R["legs"]:
         df[f"{L['act'][0]} {L['K']} {L['type']}"] = L["prices"].round(2)
     df["P&L"] = R["pnl"].round(0)
+    df["Estimated"] = np.any([L["est"] for L in R["legs"]], axis=0)
     return df
 
 
-def make_chart(R: dict, mode: str) -> go.Figure:
-    g = R["grid"]
-    x = g["ts"]
-    fig = go.Figure()
-    if mode == "Combined P&L":
-        col = "#10b981" if R["pnl"][-1] >= 0 else "#ef4444"
-        fig.add_trace(go.Scatter(x=x, y=R["pnl"], mode="lines", name="P&L", line=dict(color=col, width=2),
-                                 fill="tozeroy", fillcolor="rgba(16,185,129,0.10)" if R["pnl"][-1] >= 0 else "rgba(239,68,68,0.10)",
-                                 hovertemplate="%{x|%d %b %H:%M}<br>₹%{y:,.0f}<extra></extra>"))
-        fig.add_hline(y=0, line_color="#94a3b8", line_width=1)
-        ys = [R["pnl"][0], R["pnl"][-1]]
-    elif mode == "Leg prices":
-        for L in R["legs"]:
-            fig.add_trace(go.Scatter(x=x, y=L["prices"], mode="lines", name=f"{L['act'].lower()} {L['K']} {L['type']}",
-                                     hovertemplate="%{x|%d %b %H:%M}<br>₹%{y:,.2f}<extra></extra>"))
-        ys = [R["legs"][0]["prices"][0], R["legs"][0]["prices"][-1]]
-    else:
-        fig.add_trace(go.Scatter(x=x, y=g["spot"], mode="lines", name=R["cfg"]["symbol"],
-                                 line=dict(color="#3b82f6", width=2),
-                                 hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.2f}<extra></extra>"))
-        ys = [g["spot"].iloc[0], g["spot"].iloc[-1]]
-    fig.add_trace(go.Scatter(x=[x.iloc[0], x.iloc[-1]], y=ys, mode="markers+text", text=["Entry", "Exit"],
-                             textposition=["top right", "top left"], marker=dict(size=10, color="#f59e0b",
-                             line=dict(color="#0a0e17", width=2)), showlegend=False, hoverinfo="skip"))
-    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")],
-                     showgrid=False)
-    fig.update_yaxes(gridcolor="rgba(148,163,184,0.18)")
-    fig.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10), hovermode="x unified",
-                      legend=dict(orientation="h", y=1.08), paper_bgcolor="rgba(0,0,0,0)",
-                      plot_bgcolor="rgba(0,0,0,0)")
-    return fig
-
-
 # ============================================================================
-# UI
+# STYLE
 # ============================================================================
-st.markdown("""
+STYLE = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
-html, body, [class*="css"] { font-family: 'IBM Plex Sans', sans-serif; }
-[data-testid="stMetricValue"] { font-family: 'IBM Plex Mono', monospace; }
-</style>""", unsafe_allow_html=True)
-
-TEMPLATES = {
-    "Short straddle":   [("SELL", "CE", "ATM offset", 0), ("SELL", "PE", "ATM offset", 0)],
-    "Short strangle":   [("SELL", "CE", "ATM offset", 3), ("SELL", "PE", "ATM offset", -3)],
-    "Long straddle":    [("BUY", "CE", "ATM offset", 0), ("BUY", "PE", "ATM offset", 0)],
-    "Bull call spread": [("BUY", "CE", "ATM offset", 0), ("SELL", "CE", "ATM offset", 4)],
-    "Iron condor":      [("SELL", "CE", "ATM offset", 3), ("SELL", "PE", "ATM offset", -3),
-                         ("BUY", "CE", "ATM offset", 6), ("BUY", "PE", "ATM offset", -6)],
-    "Single leg":       [("BUY", "CE", "ATM offset", 0)],
+:root{
+  --hx-pos:#16a37a; --hx-neg:#e5484d; --hx-amber:#d69e2e; --hx-accent:var(--primary-color,#5aa2ff);
+  --hx-card:var(--secondary-background-color,#121b26); --hx-line:rgba(148,163,184,.22);
+  --hx-muted:rgba(148,163,184,.95); --hx-mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
 }
+html, body, [class*="css"], .stMarkdown { font-family:'IBM Plex Sans',sans-serif; }
+.block-container{ padding-top:2.2rem; max-width:1400px; }
+h1{ font-weight:600 !important; letter-spacing:-.015em; }
+.hx-chips{ display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 14px; }
+.hx-chip{ font-size:12.5px; padding:4px 11px; border-radius:999px; border:1px solid var(--hx-line); color:var(--hx-muted); background:var(--hx-card); }
+.hx-chip.strong{ color:inherit; font-weight:600; }
+.hx-chip.live{ color:var(--hx-pos); border-color:var(--hx-pos); }
+.hx-chip.sim{ color:var(--hx-amber); border-color:var(--hx-amber); }
+.hx-hero{ display:grid; grid-template-columns:minmax(260px,340px) 1fr; gap:14px; margin-bottom:14px; }
+@media (max-width:900px){ .hx-hero{ grid-template-columns:1fr; } }
+.hx-main{ background:var(--hx-card); border:1px solid var(--hx-line); border-radius:14px; padding:18px 20px 12px; position:relative; overflow:hidden; }
+.hx-main::before{ content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background:var(--hx-line); }
+.hx-main.pos::before{ background:var(--hx-pos); } .hx-main.neg::before{ background:var(--hx-neg); }
+.hx-main .k, .hx-kpi .k{ font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--hx-muted); }
+.hx-main .big{ font:500 40px/1.15 var(--hx-mono); margin:6px 0 8px; font-variant-numeric:tabular-nums; }
+.hx-kpis{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }
+.hx-kpi{ background:var(--hx-card); border:1px solid var(--hx-line); border-radius:12px; padding:12px 14px; }
+.hx-kpi .v{ font:500 22px/1.25 var(--hx-mono); margin-top:4px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.hx-kpi .s{ font-size:12px; color:var(--hx-muted); margin-top:2px; }
+.pos{ color:var(--hx-pos); } .neg{ color:var(--hx-neg); } .flat{ color:inherit; }
+.hx-legs{ display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:10px; margin:4px 0 18px; }
+.hx-leg{ background:var(--hx-card); border:1px solid var(--hx-line); border-left:4px solid var(--hx-line); border-radius:12px; padding:12px 14px; }
+.hx-leg.buy{ border-left-color:var(--hx-pos); } .hx-leg.sell{ border-left-color:var(--hx-neg); }
+.hx-leg .top{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.hx-leg .nm{ font-weight:600; font-size:13.5px; }
+.hx-leg .px{ font:400 13px var(--hx-mono); margin:8px 0 2px; display:flex; flex-wrap:wrap; gap:6px; align-items:baseline; }
+.hx-leg .px .arr, .hx-leg .px .qty{ color:var(--hx-muted); font-family:'IBM Plex Sans',sans-serif; font-size:12px; }
+.hx-leg .px .qty{ flex-basis:100%; }
+.hx-leg .pl{ font:500 20px var(--hx-mono); margin:6px 0 8px; }
+.hx-leg .bar{ height:4px; border-radius:2px; background:var(--hx-line); overflow:hidden; }
+.hx-leg .bar i{ display:block; height:100%; } .hx-leg .bar i.pos{ background:var(--hx-pos); } .hx-leg .bar i.neg{ background:var(--hx-neg); }
+.hx-badge{ display:inline-block; font-size:11px; font-weight:600; letter-spacing:.04em; padding:2px 8px; border-radius:5px; color:#fff; }
+.hx-badge.buy{ background:var(--hx-pos); } .hx-badge.sell{ background:var(--hx-neg); }
+.hx-mini{ font-size:11px; padding:1px 7px; border-radius:999px; border:1px solid var(--hx-line); color:var(--hx-muted); }
+.hx-mini.warn{ color:var(--hx-amber); border-color:var(--hx-amber); }
+.hx-ev{ font-size:12px; color:var(--hx-muted); } .hx-ev.expiry{ color:var(--hx-amber); font-weight:600; }
+.hx-tablewrap{ overflow:auto; border:1px solid var(--hx-line); border-radius:12px; background:var(--hx-card); }
+.hx-table{ border-collapse:collapse; width:100%; font-size:13px; }
+.hx-table th{ position:sticky; top:0; text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--hx-muted); font-weight:500; padding:10px 14px; border-bottom:1px solid var(--hx-line); background:var(--hx-card); white-space:nowrap; }
+.hx-table td{ padding:9px 14px; border-bottom:1px solid var(--hx-line); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.hx-table td.r, .hx-table th.r{ text-align:right; font-family:var(--hx-mono); }
+.hx-table tr:last-child td{ border-bottom:0; } .hx-table tbody tr:hover{ background:rgba(148,163,184,.07); }
+.hx-note{ font-size:12.5px; color:var(--hx-muted); margin:8px 2px; }
+.hx-sec{ font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--hx-muted); margin:18px 0 8px; font-weight:600; }
+[data-testid="stSidebar"] .stButton button{ border-radius:8px; }
+</style>
+"""
+
+# ============================================================================
+# SIDEBAR: LEG BUILDER (add, duplicate, remove, per-leg expiry)
+# ============================================================================
+TEMPLATES = {
+    "Short straddle":   [("SELL", "CE", 1, "ATM offset", 0), ("SELL", "PE", 1, "ATM offset", 0)],
+    "Short strangle":   [("SELL", "CE", 1, "ATM offset", 3), ("SELL", "PE", 1, "ATM offset", -3)],
+    "Long straddle":    [("BUY", "CE", 1, "ATM offset", 0), ("BUY", "PE", 1, "ATM offset", 0)],
+    "Bull call spread": [("BUY", "CE", 1, "ATM offset", 0), ("SELL", "CE", 1, "ATM offset", 4)],
+    "Iron condor":      [("SELL", "CE", 1, "ATM offset", 3), ("SELL", "PE", 1, "ATM offset", -3),
+                         ("BUY", "CE", 1, "ATM offset", 6), ("BUY", "PE", 1, "ATM offset", -6)],
+    "Calendar spread":  [("SELL", "CE", 1, "ATM offset", 0), ("BUY", "CE", 2, "ATM offset", 0)],
+    "Single leg":       [("BUY", "CE", 1, "ATM offset", 0)],
+}
+MODES = ["ATM offset", "Fixed strike", "Closest premium"]
+VAL_DEFAULT = {"ATM offset": 0.0, "Fixed strike": 0.0, "Closest premium": 100.0}
 
 
-def legs_df(rows) -> pd.DataFrame:
-    return pd.DataFrame([{"Action": a, "Type": t, "Selection": m, "Value": float(v), "Lots": 1} for a, t, m, v in rows])
+def _exp_token(code: int) -> str:
+    sym = st.session_state.get("symbol", "NIFTY")
+    return f"{'Weekly' if SYMBOLS[sym]['weekly'] else 'Monthly'} {code}"
 
 
-if "legs" not in st.session_state:
-    st.session_state["legs"] = legs_df(TEMPLATES["Short straddle"])
-if "res" not in st.session_state:
-    st.session_state["res"] = None
+def _new_leg(act="BUY", typ="CE", code=1, mode="ATM offset", val=0.0, lots=1, exp=None, after=None):
+    lid = st.session_state.get("leg_seq", 0) + 1
+    st.session_state["leg_seq"] = lid
+    st.session_state[f"act_{lid}"] = act
+    st.session_state[f"typ_{lid}"] = typ
+    st.session_state[f"exp_{lid}"] = exp or _exp_token(code)
+    st.session_state[f"mode_{lid}"] = mode
+    st.session_state[f"val_{lid}_{mode}"] = float(val)
+    st.session_state[f"lots_{lid}"] = int(lots)
+    ids = st.session_state.setdefault("leg_ids", [])
+    if after in ids:
+        ids.insert(ids.index(after) + 1, lid)
+    else:
+        ids.append(lid)
+    return lid
 
+
+def _drop_leg_state(lid: int):
+    for k in [k for k in st.session_state.keys() if k.endswith(f"_{lid}") or f"_{lid}_" in k]:
+        del st.session_state[k]
+
+
+def cb_add():
+    _new_leg("BUY", "CE", 1, "ATM offset", 0, 1)
+
+
+def cb_delete(lid):
+    st.session_state["leg_ids"].remove(lid)
+    _drop_leg_state(lid)
+
+
+def cb_duplicate(lid):
+    ss = st.session_state
+    mode = ss[f"mode_{lid}"]
+    _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
+             exp=ss[f"exp_{lid}"], after=lid)
+
+
+def cb_template():
+    name = st.session_state.get("tpl")
+    if name in TEMPLATES:
+        for lid in list(st.session_state.get("leg_ids", [])):
+            _drop_leg_state(lid)
+        st.session_state["leg_ids"] = []
+        for act, typ, code, mode, val in TEMPLATES[name]:
+            _new_leg(act, typ, code, mode, val, 1)
+    st.session_state["tpl"] = "Choose a template"
+
+
+def cb_clear():
+    for lid in list(st.session_state.get("leg_ids", [])):
+        _drop_leg_state(lid)
+    st.session_state["leg_ids"] = []
+
+
+def collect_specs() -> List[dict]:
+    ss = st.session_state
+    out = []
+    for lid in ss.get("leg_ids", []):
+        mode = ss[f"mode_{lid}"]
+        out.append(dict(act=ss[f"act_{lid}"], type=ss[f"typ_{lid}"], exp=ss[f"exp_{lid}"],
+                        cdate=ss.get(f"cdate_{lid}"), mode=mode, val=ss.get(f"val_{lid}_{mode}", 0.0),
+                        lots=ss[f"lots_{lid}"]))
+    return out
+
+
+def render_leg_editor(symbol: str, entry_date: date):
+    ss = st.session_state
+    opts = expiry_options(symbol)
+    css = []
+    for lid in ss["leg_ids"]:
+        col = "#16a37a" if ss.get(f"act_{lid}") == "BUY" else "#e5484d"
+        css.append(f".st-key-legbox_{lid}{{border-left:4px solid {col} !important;}}")
+    st.markdown(f"<style>{''.join(css)}</style>", unsafe_allow_html=True)
+
+    for n, lid in enumerate(list(ss["leg_ids"]), start=1):
+        if ss.get(f"exp_{lid}") not in opts:          # underlying changed, keep a valid choice
+            ss[f"exp_{lid}"] = "Weekly 1" if "Weekly 1" in opts else "Monthly 1"
+        with st.container(border=True, key=f"legbox_{lid}"):
+            h1, h2, h3 = st.columns([5, 1, 1])
+            h1.markdown(f"**Leg {n}**")
+            h2.button("⧉", key=f"dup_{lid}", help="Duplicate this leg", on_click=cb_duplicate, args=(lid,))
+            h3.button("✕", key=f"del_{lid}", help="Remove this leg", on_click=cb_delete, args=(lid,))
+            c1, c2 = st.columns(2)
+            c1.radio("Action", ["BUY", "SELL"], key=f"act_{lid}", horizontal=True, label_visibility="collapsed",
+                     format_func=str.title)
+            c2.radio("Type", ["CE", "PE"], key=f"typ_{lid}", horizontal=True, label_visibility="collapsed")
+
+            def lab(t, _opts=opts):
+                if t == "Custom date":
+                    return "Custom date"
+                try:
+                    return f"{t} · {resolve_expiry(symbol, t, None, entry_date)[1]:%a %d %b}"
+                except Exception:
+                    return t
+            st.selectbox("Expiry", opts, key=f"exp_{lid}", format_func=lab)
+            if ss[f"exp_{lid}"] == "Custom date":
+                st.date_input("Expiry date", value=entry_date, key=f"cdate_{lid}", min_value=entry_date)
+            st.selectbox("Strike selection", MODES, key=f"mode_{lid}")
+            mode = ss[f"mode_{lid}"]
+            v1, v2 = st.columns(2)
+            if mode == "ATM offset":
+                v1.number_input("Steps from ATM", key=f"val_{lid}_{mode}", step=1.0, format="%g",
+                                help="CE +3 is three strikes above spot, PE -3 is three strikes below.")
+            elif mode == "Fixed strike":
+                step = SYMBOLS[symbol]["step"]
+                if f"val_{lid}_{mode}" not in ss:
+                    ss[f"val_{lid}_{mode}"] = float(round(SYMBOLS[symbol]["base"] / step) * step)
+                v1.number_input("Strike", key=f"val_{lid}_{mode}", step=float(step), format="%g")
+            else:
+                if f"val_{lid}_{mode}" not in ss:
+                    ss[f"val_{lid}_{mode}"] = VAL_DEFAULT[mode]
+                v1.number_input("Target premium (₹)", key=f"val_{lid}_{mode}", step=5.0, format="%g")
+            v2.number_input("Lots", min_value=1, step=1, key=f"lots_{lid}")
+    b1, b2 = st.columns([3, 1])
+    b1.button("＋ Add a leg", on_click=cb_add, width="stretch", disabled=len(ss["leg_ids"]) >= 8,
+              help="Up to 8 legs")
+    b2.button("Clear", on_click=cb_clear, width="stretch", help="Remove all legs")
+
+
+# ============================================================================
+# APP
+# ============================================================================
+st.markdown(STYLE, unsafe_allow_html=True)
 st.title("🧪 HedGEX Historical Strategy Tester")
 st.caption("Replay a position or strategy between any two timestamps. Data is fetched only when you press the button.")
+
+if "leg_ids" not in st.session_state:
+    st.session_state["leg_ids"] = []
+    for act, typ, code, mode, val in TEMPLATES["Short straddle"]:
+        _new_leg(act, typ, code, mode, val, 1)
+st.session_state.setdefault("res", None)
+st.session_state.setdefault("tpl", "Choose a template")
 
 with st.sidebar:
     source_label = st.radio("Data source", ["Live (Dhan)", "Simulated (no API)"], horizontal=True,
                             help="Simulated uses generated prices in the same shape as Dhan. Use it to test the layout.")
     source = "live" if source_label.startswith("Live") else "sim"
-
     if source == "live":
-        with st.expander("Dhan connection", expanded=False):
+        with st.expander("Dhan connection"):
             s = token_status()
             st.write(f"Token source: **{s['source']}**")
             st.write(f"Valid until: **{s['expiry']}**")
@@ -756,16 +1170,10 @@ with st.sidebar:
                 get_token(force=True)
                 st.rerun()
 
-    st.subheader("1. Underlying and expiry")
-    symbol = st.selectbox("Underlying", list(SYMBOLS))
-    weekly_ok = SYMBOLS[symbol]["weekly"]
-    flag_label = st.radio("Expiry type", ["Weekly", "Monthly"] if weekly_ok else ["Monthly"], horizontal=True)
-    flag = "WEEK" if flag_label == "Weekly" else "MONTH"
-    if not weekly_ok:
+    st.subheader("1. Underlying")
+    symbol = st.selectbox("Underlying", list(SYMBOLS), key="symbol", label_visibility="collapsed")
+    if not SYMBOLS[symbol]["weekly"]:
         st.caption("Weekly expiries are available for NIFTY only.")
-    code = st.selectbox("Expiry to trade", [1, 2, 3], format_func=lambda c: {1: "Current (nearest to entry date)", 2: "Next", 3: "Far"}[c])
-    override = st.checkbox("Pick the expiry date myself")
-    expiry_override = st.date_input("Expiry date", value=date(2026, 12, 1)) if override else None
 
     st.subheader("2. Entry and exit")
     c1, c2 = st.columns(2)
@@ -775,94 +1183,75 @@ with st.sidebar:
     exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60)
     interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
                             format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
-    fill = st.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
-                    help="Open is the price at the bar time. Close is the price at the end of that bar.")
-    resolved_exp = expiry_override or expiry_list(flag, entry_date)[code - 1]
-    st.caption(f"Expiry used: **{resolved_exp.strftime('%a %d %b %Y')}**")
+    fc1, fc2 = st.columns(2)
+    fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
+                     help="Open is the price at the bar time. Close is the price at the end of that bar.")
+    estimate = fc2.radio("Uncovered bars", ["Estimate", "Carry"], horizontal=True,
+                         help="The app asks Dhan for up to ATM±25. If Dhan returns nothing for a far strike, Estimate prices "
+                              "the bar with Black-Scholes using the ATM IV. Carry repeats the last known price.") == "Estimate"
 
     st.subheader("3. Legs")
-    tpl = st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES))
-    if tpl != "Choose a template" and st.session_state.get("_tpl") != tpl:
-        st.session_state["legs"] = legs_df(TEMPLATES[tpl])
-        st.session_state["_tpl"] = tpl
-        st.session_state.pop("legs_editor", None)
-    edited = st.data_editor(
-        st.session_state["legs"], key="legs_editor", num_rows="dynamic", width="stretch", hide_index=True,
-        column_config={
-            "Action": st.column_config.SelectboxColumn(options=["BUY", "SELL"], required=True),
-            "Type": st.column_config.SelectboxColumn(options=["CE", "PE"], required=True),
-            "Selection": st.column_config.SelectboxColumn(options=["ATM offset", "Fixed strike", "Closest premium"], required=True),
-            "Value": st.column_config.NumberColumn(help="ATM offset: steps from ATM (CE +3 is above spot). Fixed strike: the strike. Closest premium: target price in ₹.", required=True),
-            "Lots": st.column_config.NumberColumn(min_value=1, step=1, required=True)})
-    st.caption("ATM+n is n strikes above spot at entry, ATM-n below. Strikes are fixed at entry and held until exit.")
-
+    st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES), key="tpl", on_change=cb_template)
+    render_leg_editor(symbol, entry_date)
     go_btn = st.button("Fetch and replay", type="primary", width="stretch")
 
 if go_btn:
-    legs = edited.dropna().copy()
-    legs["Lots"] = legs["Lots"].astype(int)
-    if legs.empty:
-        st.error("Add at least one leg.")
-    else:
-        cfg = dict(symbol=symbol, flag=flag, code=code, expiry_override=expiry_override, entry_date=entry_date,
-                   entry_time=entry_time, exit_date=exit_date, exit_time=exit_time, interval=interval,
-                   fill=fill, source=source)
-        status = st.status("Fetching data", expanded=True)
-        try:
-            R = run_replay(cfg, legs, lambda m: status.write(m))
-            status.update(label=f"Loaded {len(R['grid'])} bars", state="complete", expanded=False)
-            st.session_state["res"] = R
-        except ReplayError as e:
-            status.update(label="Could not run", state="error")
-            st.error(str(e))
-        except RuntimeError as e:
-            status.update(label="Dhan request failed", state="error")
-            st.error(f"{e} Nothing was cached for the failed request, so you can press the button again.")
+    cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
+               interval=interval, fill=fill, source=source, estimate=estimate)
+    status = st.status("Fetching data", expanded=True)
+    try:
+        R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
+        status.update(label=f"Loaded {len(R['grid'])} bars", state="complete", expanded=False)
+        st.session_state["res"] = R
+    except ReplayError as e:
+        status.update(label="Could not run", state="error")
+        st.error(str(e))
+    except RuntimeError as e:
+        status.update(label="Dhan request failed", state="error")
+        st.error(f"{e} Nothing was cached for the failed request, so you can press the button again.")
 
 R = st.session_state["res"]
 if R is None:
     st.info("Set the strategy in the sidebar and press **Fetch and replay**.")
     st.stop()
 
-cfgR = R["cfg"]
-pnl = R["pnl"]
-peak, dd = -1e18, 0.0
-for v in pnl:
-    peak = max(peak, v)
-    dd = min(dd, v - peak)
-net = sum(-L["sign"] * L["prices"][0] * L["qty"] for L in R["legs"])
-g = R["grid"]
-
 if R["capped"]:
-    st.warning("The contract expires before your exit time, so the position closes at expiry.")
+    st.warning("Your exit time is after the last expiry, so the position closes at expiry.")
 if R["skipped"]:
-    st.caption("Skipped days: " + ", ".join(R["skipped"]))
-if any(R["missing"].values()):
-    st.warning("Some bars had no price for a leg and were filled from the nearest bar: "
-               + ", ".join(f"leg {i + 1}: {n}" for i, n in R["missing"].items() if n))
+    st.caption("Skipped: " + ", ".join(R["skipped"]))
+if R["est_total"]:
+    st.warning(f"{R['est_total']} bar(s) were priced with a Black-Scholes estimate because the held strike was outside "
+               "the strike range Dhan returned for those bars. They are shaded amber on the chart and marked * in the fills.")
 
-m = st.columns(6)
-m[0].metric("Net P&L", money(pnl[-1]))
-m[1].metric("Best point", money(pnl.max()))
-m[2].metric("Worst point", money(pnl.min()))
-m[3].metric("Max drawdown", money(dd))
-m[4].metric("Net credit" if net >= 0 else "Net debit", money(abs(net)))
-m[5].metric("Bars / API calls", f"{len(g)} / {R['calls'] if cfgR['source'] == 'live' else 'n/a'}")
-st.caption(f"{cfgR['symbol']} {g.iloc[0]['ts']:%d %b %H:%M} to {g.iloc[-1]['ts']:%d %b %H:%M}, expiry {R['expiry']:%d %b %Y}, "
-           f"ATM at entry {R['atm_entry']}, source: {'Dhan' if cfgR['source'] == 'live' else 'simulated'}")
+render_header(R)
+render_hero(R)
+st.markdown('<div class="hx-sec">Legs</div>', unsafe_allow_html=True)
+render_legs(R)
 
-mode = st.radio("Chart", ["Combined P&L", "Leg prices", "Spot"], horizontal=True, label_visibility="collapsed")
+st.markdown('<div class="hx-sec">Replay</div>', unsafe_allow_html=True)
+mode = st.radio("Chart", ["Combined P&L", "Leg prices", "Spot", "Drawdown"], horizontal=True,
+                label_visibility="collapsed")
 st.plotly_chart(make_chart(R, mode), width="stretch")
 
-tab1, tab2, tab3 = st.tabs(["Fills", "Daily", "Bar data"])
-with tab1:
-    F = fills_table(R)
-    st.dataframe(F, width="stretch", hide_index=True)
-    st.dataframe(leg_pnl_table(R), width="stretch", hide_index=True)
-    st.download_button("Download fills as CSV", F.to_csv(index=False).encode(), "strategy_fills.csv", "text/csv")
-with tab2:
-    st.dataframe(daily_table(R), width="stretch", hide_index=True)
-with tab3:
-    B = bars_table(R)
-    st.dataframe(B, width="stretch", hide_index=True, height=380)
+t1, t2, t3, t4 = st.tabs(["Fills", "Payoff", "Daily", "Bar data"])
+with t1:
+    render_fills(R)
+    st.download_button("Download fills as CSV", fills_dataframe(R).to_csv(index=False).encode(),
+                       "strategy_fills.csv", "text/csv")
+with t2:
+    fig, info = payoff_figure(R)
+    if fig is None:
+        st.info("The payoff diagram needs every leg on the same expiry. Calendar and diagonal spreads are shown in the replay only.")
+    else:
+        st.plotly_chart(fig, width="stretch")
+        chips = [f'<span class="hx-chip">Max profit in range <b class="pos">{money(info["max"], True)}</b></span>',
+                 f'<span class="hx-chip">Max loss in range <b class="neg">{money(info["min"])}</b></span>']
+        chips += [f'<span class="hx-chip">Break-even <b>{b:,.0f}</b></span>' for b in info["be"]]
+        st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
+        st.caption("Payoff at expiry from the entry prices, spot range of ±7% around the entry spot.")
+with t3:
+    render_daily(R)
+with t4:
+    B = bars_dataframe(R)
+    st.dataframe(B, hide_index=True, height=380, width="stretch")
     st.download_button("Download bar data as CSV", B.to_csv(index=False).encode(), "strategy_bars.csv", "text/csv")
