@@ -1164,11 +1164,630 @@ def render_leg_editor(symbol: str, entry_date: date):
 
 
 # ============================================================================
+# LIVE TRADE PLANNER (plan only, no orders are ever sent)
+# ============================================================================
+CHAIN_MIN_INTERVAL = 3.2     # Dhan allows about one option chain request per 3 seconds
+RATE = 0.07
+PLAN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "saved_plans.json")
+PLAN_PATH = "plans/saved_plans.json"
+
+
+class PlanError(Exception):
+    pass
+
+
+def _chain_wait():
+    s = _net_store()
+    with s["lock"]:
+        now = time.monotonic()
+        wait = max(0.0, s.get("chain_next", 0.0) - now)
+        s["chain_next"] = max(now, s.get("chain_next", 0.0)) + CHAIN_MIN_INTERVAL
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _dhan_post(path: str, body: dict, chain: bool = False) -> dict:
+    """POST to a Dhan v2 endpoint with the shared token, one forced renewal on auth failure, and retries."""
+    s = _net_store()
+    renewed = False
+    for k in range(3):
+        _chain_wait() if chain else _wait_slot()
+        s["calls"] += 1
+        tok = get_token()
+        if not tok:
+            raise RuntimeError("No Dhan access token. " + (_token_store()["last_error"] or "Check the Dhan secrets."))
+        cid = _cfg("DHAN_CLIENT_ID", "1100480354")
+        headers = {"access-token": tok, "client-id": cid, "dhanClientId": cid, "Content-Type": "application/json"}
+        try:
+            r = requests.post(f"https://api.dhan.co/v2/{path}", headers=headers, json=body, timeout=25)
+        except Exception as e:
+            s["last_error"] = f"network: {str(e)[:120]}"
+            time.sleep(min(2 ** k, 6))
+            continue
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except Exception:
+                continue
+        txt = (r.text or "")[:300]
+        if "DH-902" in txt:
+            raise RuntimeError("This Dhan account has no Data API access (DH-902).")
+        if _auth_failed(r):
+            if renewed:
+                raise RuntimeError(f"Dhan rejected the token twice: {txt[:120]}")
+            get_token(force=True)
+            renewed = True
+            continue
+        if r.status_code == 429 or r.status_code >= 500 or "DH-904" in txt:
+            s["last_error"] = f"HTTP {r.status_code}: {txt[:120]}"
+            time.sleep(min(3 * 2 ** k, 10))
+            continue
+        raise RuntimeError(f"Dhan {path} returned HTTP {r.status_code}: {txt[:160]}")
+    raise RuntimeError(s["last_error"] or "Dhan did not respond.")
+
+
+# ---- Black-Scholes helpers (vectorised, CE/PE naming) -----------------------
+_erf_v = np.vectorize(math.erf)
+
+
+def _ncdf_v(x):
+    return 0.5 * (1.0 + _erf_v(np.asarray(x, dtype=float) / math.sqrt(2.0)))
+
+
+def bs_vec(opt: str, S, K: float, T: float, iv: float, r: float = RATE) -> np.ndarray:
+    S = np.asarray(S, dtype=float)
+    if T <= 1e-7 or iv <= 0:
+        return np.maximum(S - K, 0.0) if opt == "CE" else np.maximum(K - S, 0.0)
+    sq = iv * math.sqrt(T)
+    d1 = (np.log(S / K) + (r + iv * iv / 2.0) * T) / sq
+    d2 = d1 - sq
+    if opt == "CE":
+        return S * _ncdf_v(d1) - K * math.exp(-r * T) * _ncdf_v(d2)
+    return K * math.exp(-r * T) * _ncdf_v(-d2) - S * _ncdf_v(-d1)
+
+
+def bs_greeks(opt: str, S: float, K: float, T: float, iv: float, r: float = RATE) -> dict:
+    """delta, gamma, theta per day, vega per 1 vol point (per unit of underlying)."""
+    if T <= 1e-7 or iv <= 0:
+        itm = (S > K) if opt == "CE" else (S < K)
+        d = (1.0 if opt == "CE" else -1.0) if itm else 0.0
+        return dict(delta=d, gamma=0.0, theta=0.0, vega=0.0)
+    sq = iv * math.sqrt(T)
+    d1 = (math.log(S / K) + (r + iv * iv / 2.0) * T) / sq
+    d2 = d1 - sq
+    pdf = math.exp(-d1 * d1 / 2.0) / math.sqrt(2.0 * math.pi)
+    N = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    if opt == "CE":
+        delta = N(d1)
+        th = -S * pdf * iv / (2 * math.sqrt(T)) - r * K * math.exp(-r * T) * N(d2)
+    else:
+        delta = N(d1) - 1.0
+        th = -S * pdf * iv / (2 * math.sqrt(T)) + r * K * math.exp(-r * T) * N(-d2)
+    return dict(delta=delta, gamma=pdf / (S * sq), theta=th / 365.0, vega=S * pdf * math.sqrt(T) / 100.0)
+
+
+def _norm_iv(v) -> float:
+    try:
+        v = float(v or 0)
+    except Exception:
+        return 0.0
+    return v / 100.0 if v > 3 else v     # Dhan reports IV in percent
+
+
+def _expiry_dt(d: date) -> datetime:
+    return IST.localize(datetime(d.year, d.month, d.day, 15, 30))
+
+
+# ---- data: expiries and chain ---------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def expiries_cached(source: str, symbol: str, day_key: str) -> List[date]:
+    if source == "live":
+        j = _dhan_post("optionchain/expirylist", {"UnderlyingScrip": SYMBOLS[symbol]["id"], "UnderlyingSeg": "IDX_I"})
+        out = sorted({date.fromisoformat(str(x)[:10]) for x in (j.get("data") or [])})
+        if not out:
+            raise RuntimeError("Dhan returned no expiry list for this underlying.")
+        return out
+    today = now_ist().date()
+    out = set(expiry_list("MONTH", today, 4, symbol))
+    if SYMBOLS[symbol]["weekly"]:
+        out |= set(expiry_list("WEEK", today, 6, symbol))
+    return sorted(out)
+
+
+def sim_chain(symbol: str, expiry: date) -> dict:
+    cfg = SYMBOLS[symbol]
+    wob = math.sin(time.time() / 90.0) * 0.0015 + ((zlib.crc32(symbol.encode()) % 100) - 50) / 50 * 0.002
+    spot = round(cfg["base"] * (1 + wob), 2)
+    T = max(0.0, (_expiry_dt(expiry) - now_ist()).total_seconds()) / (365 * 86400)
+    atm = round(spot / cfg["step"]) * cfg["step"]
+    opts = {}
+    for i in range(-40, 41):
+        K = int(atm + i * cfg["step"])
+        for side in ("CE", "PE"):
+            m = math.log(K / spot)
+            iv = 0.135 + 0.6 * m * m + (-0.12 * m if side == "PE" else 0.0) + 0.02 * math.exp(-T * 20)
+            px = float(bs_vec(side, np.array([spot]), K, T, iv)[0])
+            if px < 0.05:
+                continue
+            h = zlib.crc32(f"{symbol}{K}{side}".encode())
+            half = max(0.05, px * (0.004 + (h % 7) * 0.003))
+            opts[(K, side)] = dict(ltp=round(px, 2), bid=round(max(px - half, 0.05), 2), ask=round(px + half, 2),
+                                   iv=iv, oi=int(2000 + (h % 90000) * math.exp(-abs(i) / 14)), vol=int(h % 50000))
+    return {"spot": spot, "opts": opts}
+
+
+def dhan_chain(symbol: str, expiry: date) -> dict:
+    j = _dhan_post("optionchain", {"UnderlyingScrip": SYMBOLS[symbol]["id"], "UnderlyingSeg": "IDX_I",
+                                   "Expiry": expiry.isoformat()}, chain=True)
+    d = j.get("data") or {}
+    opts = {}
+    for k, v in (d.get("oc") or {}).items():
+        try:
+            K = int(round(float(k)))
+        except Exception:
+            continue
+        for side, key in (("CE", "ce"), ("PE", "pe")):
+            o = v.get(key)
+            if not o:
+                continue
+            opts[(K, side)] = dict(ltp=float(o.get("last_price") or 0), bid=float(o.get("top_bid_price") or 0),
+                                   ask=float(o.get("top_ask_price") or 0), iv=_norm_iv(o.get("implied_volatility")),
+                                   oi=int(o.get("oi") or 0), vol=int(o.get("volume") or 0))
+    spot = float(d.get("last_price") or 0)
+    if not opts or spot <= 0:
+        raise RuntimeError(f"Dhan returned an empty option chain for {symbol} {expiry:%d %b %Y}.")
+    return {"spot": spot, "opts": opts}
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def chain_cached(source: str, symbol: str, expiry_iso: str, nonce: int) -> dict:
+    exp = date.fromisoformat(expiry_iso)
+    out = dhan_chain(symbol, exp) if source == "live" else sim_chain(symbol, exp)
+    out["fetched"] = now_ist().strftime("%H:%M:%S")
+    return out
+
+
+# ---- building the plan ------------------------------------------------------
+def _snap(d: date, listed: List[date]) -> date:
+    if d in listed:
+        return d
+    near = min(listed, key=lambda x: abs((x - d).days))
+    if abs((near - d).days) <= 3:
+        return near
+    raise PlanError(f"No listed expiry near {d:%d %b %Y}. Listed: " + ", ".join(f"{x:%d %b}" for x in listed[:6]))
+
+
+def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str, nonce: int) -> dict:
+    if not specs:
+        raise PlanError("Add at least one leg.")
+    now = now_ist()
+    today = now.date()
+    listed = expiries_cached(source, symbol, today.isoformat())
+    resolved = []
+    for sp in specs:
+        _, d = resolve_expiry(symbol, sp["exp"], sp.get("cdate"), today)
+        resolved.append(_snap(d, listed))
+    chains = {d: chain_cached(source, symbol, d.isoformat(), nonce) for d in sorted(set(resolved))}
+    first = chains[min(chains)]
+    spot = first["spot"]
+    legs, notes = [], []
+    for sp, d in zip(specs, resolved):
+        ch, typ = chains[d], sp["type"]
+        opts = ch["opts"]
+        strikes = sorted({k for (k, t) in opts if t == typ and opts[(k, t)]["ltp"] + opts[(k, t)]["bid"] + opts[(k, t)]["ask"] > 0})
+        if not strikes:
+            raise PlanError(f"No live {typ} prices for the {d:%d %b} expiry.")
+        mode, val = sp["mode"], float(sp["val"])
+        atm = min(strikes, key=lambda k: abs(k - ch["spot"]))
+        if mode == "ATM offset":
+            i = strikes.index(atm) + int(val)
+            if not 0 <= i < len(strikes):
+                raise PlanError(f"ATM {int(val):+d} is outside the {d:%d %b} chain ({strikes[0]} to {strikes[-1]}).")
+            K = strikes[i]
+        elif mode == "Fixed strike":
+            K = min(strikes, key=lambda k: abs(k - val))
+            if K != int(val):
+                notes.append(f"{int(val)} {typ} is not listed for {d:%d %b}; nearest listed strike {K} was used.")
+        else:
+            cand = [k for k in strikes if opts[(k, typ)]["ltp"] > 0]
+            K = min(cand, key=lambda k: abs(opts[(k, typ)]["ltp"] - val))
+        o = opts[(K, typ)]
+        act = sp["act"]
+        bid, ask, ltp = o["bid"], o["ask"], o["ltp"]
+        if basis == "Last":
+            px = ltp
+        elif basis == "Bid/Ask":
+            px = (ask if act == "BUY" else bid) or ltp
+        else:
+            px = (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
+        if px <= 0:
+            raise PlanError(f"No live price for {symbol} {K} {typ} {d:%d %b}.")
+        T = max(0.0, (_expiry_dt(d) - now).total_seconds()) / (365 * 86400)
+        iv = o["iv"]
+        approx_iv = False
+        if iv <= 0:
+            iv, approx_iv = 0.15, True
+        mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
+        legs.append(dict(act=act, typ=typ, K=K, expiry=d, lots=int(sp["lots"]), qty=int(sp["lots"]) * lot,
+                         sign=1 if act == "BUY" else -1, px=float(px), bid=bid, ask=ask, ltp=ltp, iv=iv, T=T,
+                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv,
+                         spread=((ask - bid) / mid * 100.0) if mid > 0 else None,
+                         name=f"{symbol} {K} {typ} {d:%d %b}"))
+    # ATM IV of the earliest expiry, used for the probability estimate
+    d0 = min(c["expiry"] for c in legs)
+    ch0 = chains[d0]
+    a0 = min({k for (k, _) in ch0["opts"]}, key=lambda k: abs(k - ch0["spot"]))
+    ivs = [ch0["opts"][(a0, t)]["iv"] for t in ("CE", "PE") if (a0, t) in ch0["opts"] and ch0["opts"][(a0, t)]["iv"] > 0]
+    return dict(symbol=symbol, spot=spot, legs=legs, notes=notes, fetched=first["fetched"], source=source,
+                atm_iv=float(np.mean(ivs)) if ivs else 0.15, chains=chains, lot=lot, basis=basis,
+                T_target=min(L["T"] for L in legs))
+
+
+def plan_pnl(plan: dict, S, days_fwd: float = 0.0, iv_add: float = 0.0) -> np.ndarray:
+    tot = np.zeros(len(S))
+    for L in plan["legs"]:
+        T = max(0.0, L["T"] - days_fwd / 365.0)
+        v = bs_vec(L["typ"], S, L["K"], T, max(0.01, L["iv"] + iv_add))
+        tot += L["sign"] * (v - L["px"]) * L["qty"]
+    return tot
+
+
+def plan_greeks(plan: dict, S: float, days_fwd: float = 0.0, iv_add: float = 0.0) -> dict:
+    out = dict(delta=0.0, gamma=0.0, theta=0.0, vega=0.0)
+    for L in plan["legs"]:
+        T = max(0.0, L["T"] - days_fwd / 365.0)
+        g = bs_greeks(L["typ"], S, L["K"], T, max(0.01, L["iv"] + iv_add))
+        for k in out:
+            out[k] += L["sign"] * L["qty"] * g[k]
+    return out
+
+
+def plan_stats(plan: dict) -> dict:
+    s0 = plan["spot"]
+    xs = np.linspace(s0 * 0.85, s0 * 1.15, 601)
+    Tt = plan["T_target"]
+    exp = plan_pnl(plan, xs, days_fwd=Tt * 365.0)
+    sgn = np.sign(exp)
+    be = [float(xs[i] - exp[i] * (xs[i + 1] - xs[i]) / (exp[i + 1] - exp[i]))
+          for i in range(len(xs) - 1) if sgn[i] != sgn[i + 1] and exp[i + 1] != exp[i]]
+    same_exp = len({L["expiry"] for L in plan["legs"]}) == 1
+    up = sum(L["sign"] * L["qty"] for L in plan["legs"] if L["typ"] == "CE")
+    unl_loss = same_exp and up < 0
+    unl_profit = same_exp and up > 0
+    # probability of profit at the first expiry, lognormal with the ATM IV and zero drift
+    sig = max(plan["atm_iv"], 0.05)
+    T = max(Tt, 1.0 / (365 * 24))
+    mu = math.log(s0) - sig * sig * T / 2.0
+    w = np.exp(-((np.log(xs) - mu) ** 2) / (2 * sig * sig * T)) / xs
+    w = w / w.sum()
+    net = sum(-L["sign"] * L["px"] * L["qty"] for L in plan["legs"])
+    return dict(xs=xs, exp=exp, be=be, max_p=float(exp.max()), max_l=float(exp.min()), unl_loss=unl_loss,
+                unl_profit=unl_profit, pop=float((w * (exp > 0)).sum()), ev=float((w * exp).sum()), net=net,
+                same_exp=same_exp)
+
+
+def plan_checks(plan: dict, st_: dict) -> List[Tuple[str, str]]:
+    out = []
+    for L in plan["legs"]:
+        if L["spread"] is not None and L["spread"] > 5:
+            out.append(("warn", f"{L['name']}: bid-ask spread is {L['spread']:.1f}% of mid, so fills may be worse than the plan."))
+        if L["act"] == "SELL" and L["bid"] <= 0:
+            out.append(("warn", f"{L['name']}: no bid on a short leg. You may not get a fill at this price."))
+        if L["oi"] < 500:
+            out.append(("warn", f"{L['name']}: open interest is only {L['oi']:,}. Liquidity is thin."))
+        if L["approx_iv"]:
+            out.append(("info", f"{L['name']}: Dhan gave no IV, so 15% was assumed for the Greeks and scenarios."))
+        if 0 < L["T"] * 365 < 1:
+            out.append(("warn", f"{L['name']} expires in {L['T'] * 365 * 24:.1f} hours. Gamma risk is very high."))
+    if st_["unl_loss"]:
+        out.append(("bad", "Loss is unlimited on the upside because the position is net short calls."))
+    if not st_["same_exp"]:
+        out.append(("info", "Legs have different expiries. The at-expiry line is drawn at the first expiry and later legs are valued with Black-Scholes."))
+    out += [("info", n) for n in plan["notes"]]
+    return out
+
+
+# ---- saved plans --------------------------------------------------------------
+def _plans_remote_load() -> Optional[dict]:
+    st_ = SharedToken()
+    if not st_.enabled:
+        return None
+    try:
+        r = requests.get(f"{st_.url}/storage/v1/object/authenticated/{st_.bucket}/{PLAN_PATH}", headers=st_._h(), timeout=15)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
+def plans_load() -> dict:
+    remote = _plans_remote_load()
+    if remote is not None:
+        return remote
+    try:
+        with open(PLAN_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def plans_save_all(plans: dict) -> str:
+    body = json.dumps(plans, indent=1)
+    where = "this server only (it may reset on redeploy, so also download the plan)"
+    st_ = SharedToken()
+    if st_.enabled:
+        try:
+            for attempt in range(2):
+                r = requests.post(f"{st_.url}/storage/v1/object/{st_.bucket}/{PLAN_PATH}",
+                                  headers=st_._h("application/json", upsert=True), data=body, timeout=15)
+                if r.status_code in (200, 201):
+                    where = "Supabase"
+                    break
+                if attempt == 0:
+                    requests.post(f"{st_.url}/storage/v1/bucket", headers=st_._h("application/json"),
+                                  json={"id": st_.bucket, "name": st_.bucket, "public": False}, timeout=15)
+        except Exception:
+            pass
+    try:
+        with open(PLAN_FILE, "w") as f:
+            f.write(body)
+    except Exception:
+        if where != "Supabase":
+            return "nowhere (the server could not write)"
+    return where
+
+
+def cb_load_plan():
+    name = st.session_state.get("plan_pick")
+    pl = st.session_state.get("_plans", {}).get(name)
+    if not pl:
+        return
+    cb_clear()
+    if pl["symbol"] in SYMBOLS:
+        st.session_state["symbol"] = pl["symbol"]
+    for sp in pl["legs"]:
+        lid = _new_leg(sp["act"], sp["type"], 1, sp["mode"], sp["val"], sp["lots"], exp=sp["exp"])
+        if sp.get("cdate"):
+            try:
+                cd = date.fromisoformat(sp["cdate"])
+                if cd >= now_ist().date():
+                    st.session_state[f"cdate_{lid}"] = cd
+            except Exception:
+                pass
+    st.session_state["plan_target"] = float(pl.get("target", 0))
+    st.session_state["plan_stop"] = float(pl.get("stop", 0))
+    st.session_state["plan_notes"] = pl.get("notes", "")
+    st.session_state["plan_name"] = name
+    st.session_state["_loaded"] = True
+
+
+# ---- rendering ----------------------------------------------------------------
+def plan_figure(plan: dict, stt: dict, scen: dict, target: float, stop: float) -> go.Figure:
+    xs = stt["xs"]
+    s0 = plan["spot"]
+    sel = (xs >= s0 * 0.92) & (xs <= s0 * 1.08)
+    xv = xs[sel]
+    exp = stt["exp"][sel]
+    t0 = plan_pnl(plan, xv, 0.0, 0.0)
+    sc = plan_pnl(plan, xv, scen["days"], scen["iv"])
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=xv, y=np.where(exp >= 0, exp, 0), mode="none", fill="tozeroy",
+                             fillcolor="rgba(22,163,122,0.16)", hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=xv, y=np.where(exp < 0, exp, 0), mode="none", fill="tozeroy",
+                             fillcolor="rgba(229,72,77,0.16)", hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=xv, y=exp, mode="lines", name="At expiry", line=dict(color="#5aa2ff", width=2.4),
+                             hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra>At expiry</extra>"))
+    fig.add_trace(go.Scatter(x=xv, y=t0, mode="lines", name="Today (T+0)", line=dict(color="#a78bfa", width=1.8, dash="dash"),
+                             hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra>Today</extra>"))
+    if scen["days"] or scen["iv"]:
+        fig.add_trace(go.Scatter(x=xv, y=sc, mode="lines", name="Scenario", line=dict(color="#f2b84b", width=1.8, dash="dot"),
+                                 hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra>Scenario</extra>"))
+    fig.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
+    if target > 0:
+        fig.add_hline(y=target, line_color="#16a37a", line_dash="dot", annotation_text="Target", annotation_position="top left")
+    if stop > 0:
+        fig.add_hline(y=-stop, line_color="#e5484d", line_dash="dot", annotation_text="Stop", annotation_position="bottom left")
+    fig.add_vline(x=s0, line_dash="dot", line_color="#f2b84b", annotation_text="Spot", annotation_position="top")
+    if scen["move"]:
+        fig.add_vline(x=s0 * (1 + scen["move"] / 100.0), line_dash="dot", line_color="#94a3b8",
+                      annotation_text="Scenario spot", annotation_position="bottom")
+    for b in stt["be"]:
+        if xv[0] <= b <= xv[-1]:
+            fig.add_trace(go.Scatter(x=[b], y=[0], mode="markers", marker=dict(size=8, color="#f2b84b"),
+                                     showlegend=False, hovertemplate=f"Break-even {b:,.0f}<extra></extra>"))
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False, tickprefix="₹")
+    fig.update_layout(height=420, margin=dict(l=8, r=8, t=24, b=8), legend=dict(orientation="h", y=1.08, x=0),
+                      font=dict(family="IBM Plex Sans, sans-serif", size=12))
+    return fig
+
+
+def _kpi(k, v, cl="", s=""):
+    return f'<div class="hx-kpi"><div class="k">{k}</div><div class="v {cl}">{v}</div><div class="s">{s}</div></div>'
+
+
+def render_plan(plan: dict, stt: dict):
+    ss = st.session_state
+    chips = [f'<span class="hx-chip strong">{plan["symbol"]}</span>',
+             f'<span class="hx-chip">Spot <b>{plan["spot"]:,.2f}</b></span>',
+             f'<span class="hx-chip">Updated {plan["fetched"]} IST</span>',
+             f'<span class="hx-chip">Entry price: {plan["basis"]}</span>',
+             f'<span class="hx-chip {"live" if plan["source"] == "live" else "sim"}">'
+             f'{"Dhan live data" if plan["source"] == "live" else "Simulated data"}</span>',
+             '<span class="hx-chip">Plan only, no orders are sent</span>']
+    st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
+
+    net = stt["net"]
+    mp = "Unlimited" if stt["unl_profit"] else money(stt["max_p"], True)
+    ml = "Unlimited" if stt["unl_loss"] else money(stt["max_l"])
+    rr = "n/a"
+    if not stt["unl_loss"] and not stt["unl_profit"] and stt["max_l"] < 0 and stt["max_p"] > 0:
+        rr = f"1 : {stt['max_p'] / abs(stt['max_l']):.2f}"
+    cards = "".join([
+        _kpi("Max profit", mp, "pos", "At the first expiry, within ±15% of spot" if not stt["unl_profit"] else "Net long calls"),
+        _kpi("Max loss", ml, "neg", "At the first expiry, within ±15% of spot" if not stt["unl_loss"] else "Net short calls"),
+        _kpi("Prob. of profit", f"{stt['pop'] * 100:.0f}%", "", f"Lognormal, ATM IV {plan['atm_iv'] * 100:.1f}%"),
+        _kpi("Risk to reward", rr, "", "Loss : profit"),
+        _kpi("Expected P&L", money(stt["ev"], True), cls(stt["ev"]), "Probability weighted, zero drift"),
+        _kpi("Break-even", ", ".join(f"{b:,.0f}" for b in stt["be"]) or "none", "", "Spot levels at expiry")])
+    st.markdown(
+        f'<div class="hx-hero"><div class="hx-main {"pos" if net >= 0 else "neg"}">'
+        f'<div class="k">{"Net credit" if net >= 0 else "Net debit"}</div>'
+        f'<div class="big {"pos" if net >= 0 else "neg"}">{money(abs(net))}</div>'
+        f'<div class="spark">{sparkline(stt["exp"])}</div></div>'
+        f'<div class="hx-kpis">{cards}</div></div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="hx-sec">Legs at live prices</div>', unsafe_allow_html=True)
+    out = []
+    for L in plan["legs"]:
+        val = -L["sign"] * L["px"] * L["qty"]
+        sp = f'{L["spread"]:.1f}%' if L["spread"] is not None else "n/a"
+        out.append(
+            f'<div class="hx-leg {L["act"].lower()}"><div class="top">{badge(L["act"])}<span class="nm">{esc(L["name"])}</span></div>'
+            f'<div class="px"><span>{L["px"]:,.2f}</span><span class="arr">bid {L["bid"]:,.2f} / ask {L["ask"]:,.2f}</span>'
+            f'<span class="qty">{L["lots"]} lot · {L["qty"]} qty · IV {L["iv"] * 100:.1f}% · spread {sp} · OI {L["oi"]:,}</span></div>'
+            f'<div class="pl {cls(val)}">{money(val, True)}</div>'
+            f'<div class="hx-ev">{"Credit" if val >= 0 else "Debit"} at entry</div></div>')
+    st.markdown(f'<div class="hx-legs">{"".join(out)}</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="hx-sec">What if</div>', unsafe_allow_html=True)
+    maxd = max(0.0, plan["T_target"] * 365.0)
+    c1, c2, c3 = st.columns(3)
+    move = c1.slider("Spot move (%)", -10.0, 10.0, 0.0, 0.25, key="sc_move")
+    ivc = c2.slider("IV change (vol points)", -10.0, 10.0, 0.0, 0.5, key="sc_iv")
+    days = c3.slider("Days passed", 0.0, float(max(round(maxd, 1), 0.1)), 0.0, 0.1, key="sc_days",
+                     help="Time forward from now. At the maximum, the first expiry is reached.")
+    scen = dict(move=move, iv=ivc / 100.0, days=days)
+    S1 = plan["spot"] * (1 + move / 100.0)
+    p_now = float(plan_pnl(plan, np.array([plan["spot"]]))[0])
+    p_sc = float(plan_pnl(plan, np.array([S1]), days, scen["iv"])[0])
+    g0 = plan_greeks(plan, plan["spot"])
+    g1 = plan_greeks(plan, S1, days, scen["iv"])
+    gk = [_kpi("Scenario P&L", money(p_sc, True), cls(p_sc), f"At spot {S1:,.0f}. Now: {money(p_now, True)}"),
+          _kpi("Net delta", f"{g1['delta']:+,.1f}", "", f"Now {g0['delta']:+,.1f} (units of the index)"),
+          _kpi("Net gamma", f"{g1['gamma']:+.4f}", "", f"Now {g0['gamma']:+.4f}"),
+          _kpi("Theta per day", money(g1["theta"], True), cls(g1["theta"]), f"Now {money(g0['theta'], True)}"),
+          _kpi("Vega per vol point", money(g1["vega"], True), cls(g1["vega"]), f"Now {money(g0['vega'], True)}")]
+    st.markdown(f'<div class="hx-kpis" style="margin-bottom:12px">{"".join(gk)}</div>', unsafe_allow_html=True)
+
+    t1, t2 = st.columns(2)
+    target = t1.number_input("Target profit (₹, 0 for none)", min_value=0.0, step=1000.0, key="plan_target")
+    stop = t2.number_input("Stop loss (₹, 0 for none)", min_value=0.0, step=1000.0, key="plan_stop")
+    st.plotly_chart(plan_figure(plan, stt, scen, target, stop), width="stretch")
+    st.caption("Greeks are Black-Scholes values from the live IV of each strike, shown for the whole position "
+               f"(theta and vega in rupees). Expiry curve is drawn at {min(L['expiry'] for L in plan['legs']):%d %b}.")
+
+    checks = plan_checks(plan, stt)
+    if checks:
+        st.markdown('<div class="hx-sec">Risk checks</div>', unsafe_allow_html=True)
+        for kind, msg in checks:
+            (st.error if kind == "bad" else st.warning if kind == "warn" else st.info)(msg)
+
+    tc, tf, ts = st.tabs(["Option chain", "Legs table", "Save and load"])
+    with tc:
+        ch = plan["chains"][min(plan["chains"])]
+        ks = sorted({k for (k, _) in ch["opts"]})
+        a = min(ks, key=lambda k: abs(k - ch["spot"]))
+        i = ks.index(a)
+        held = {(L["K"], L["typ"]) for L in plan["legs"] if L["expiry"] == min(plan["chains"])}
+        rows = []
+        for k in ks[max(0, i - 8): i + 9]:
+            ce, pe = ch["opts"].get((k, "CE")), ch["opts"].get((k, "PE"))
+            f = lambda o, key, fmt: (fmt.format(o[key]) if o else "-")
+            mark = " ◀" if k == a else ""
+            rows.append([f(ce, "oi", "{:,}"), f"{ce['iv'] * 100:.1f}" if ce else "-",
+                         ("<b>" if (k, "CE") in held else "") + f(ce, "ltp", "{:,.2f}") + ("</b>" if (k, "CE") in held else ""),
+                         f"<b>{k}{mark}</b>",
+                         ("<b>" if (k, "PE") in held else "") + f(pe, "ltp", "{:,.2f}") + ("</b>" if (k, "PE") in held else ""),
+                         f"{pe['iv'] * 100:.1f}" if pe else "-", f(pe, "oi", "{:,}")])
+        st.markdown(html_table(["CE OI", "CE IV %", "CE LTP", "Strike", "PE LTP", "PE IV %", "PE OI"], rows,
+                               ["r", "r", "r", "r", "r", "r", "r"]), unsafe_allow_html=True)
+        st.caption(f"Chain for the {min(plan['chains']):%d %b} expiry. Bold prices are your legs. ◀ marks ATM.")
+    with tf:
+        df = pd.DataFrame([{"Action": L["act"], "Contract": L["name"], "Lots": L["lots"], "Qty": L["qty"],
+                            "Entry price": round(L["px"], 2), "Bid": L["bid"], "Ask": L["ask"], "IV %": round(L["iv"] * 100, 2),
+                            "OI": L["oi"], "Premium (₹)": round(-L["sign"] * L["px"] * L["qty"], 0)} for L in plan["legs"]])
+        st.dataframe(df, hide_index=True, width="stretch")
+        st.download_button("Download legs as CSV", df.to_csv(index=False).encode(), "plan_legs.csv", "text/csv")
+    with ts:
+        st.text_input("Plan name", key="plan_name", placeholder="e.g. Tuesday short strangle")
+        st.text_area("Notes", key="plan_notes", height=80)
+        record = dict(name=ss.get("plan_name", "").strip(), saved_at=now_ist().isoformat(timespec="seconds"),
+                      symbol=plan["symbol"], lot=plan["lot"], basis=plan["basis"],
+                      legs=[{**sp, "cdate": sp["cdate"].isoformat() if sp.get("cdate") else None} for sp in collect_specs()],
+                      target=float(target), stop=float(stop), notes=ss.get("plan_notes", ""),
+                      snapshot=dict(spot=plan["spot"], net=net, max_profit=stt["max_p"], max_loss=stt["max_l"],
+                                    pop=stt["pop"], at=plan["fetched"]))
+        if st.button("Save plan", disabled=not record["name"]):
+            plans = plans_load()
+            plans[record["name"]] = record
+            where = plans_save_all(plans)
+            st.success(f"Saved '{record['name']}' to {where}.")
+        st.download_button("Download this plan (JSON)", json.dumps(record, indent=1).encode(),
+                           f"plan_{record['name'] or 'untitled'}.json".replace(" ", "_"), "application/json")
+        plans = plans_load()
+        ss["_plans"] = plans
+        if plans:
+            st.selectbox("Saved plans", sorted(plans), key="plan_pick")
+            pk = ss.get("plan_pick")
+            if pk in plans:
+                sn = plans[pk].get("snapshot", {})
+                st.caption(f"Saved {plans[pk].get('saved_at', '')} at spot {sn.get('spot', 0):,.0f}, "
+                           f"net {money(sn.get('net', 0), True)}, probability of profit {sn.get('pop', 0) * 100:.0f}%.")
+            st.button("Load into the leg editor", on_click=cb_load_plan)
+        else:
+            st.caption("No saved plans yet.")
+
+
+def planner_body(source: str, symbol: str, lot: int, basis: str):
+    ss = st.session_state
+    if ss.pop("_loaded", False):
+        st.rerun()                      # a saved plan changed the leg editor in the sidebar
+    try:
+        plan = build_plan(source, symbol, lot, collect_specs(), basis, ss.get("chain_nonce", 0))
+    except PlanError as e:
+        st.warning(str(e))
+        return
+    except RuntimeError as e:
+        st.error(f"{e} Nothing was cached for the failed request, so you can refresh.")
+        return
+    render_plan(plan, plan_stats(plan))
+
+
+@st.fragment
+def planner_static(source, symbol, lot, basis):
+    planner_body(source, symbol, lot, basis)
+
+
+@st.fragment(run_every=30)
+def planner_30(source, symbol, lot, basis):
+    planner_body(source, symbol, lot, basis)
+
+
+@st.fragment(run_every=60)
+def planner_60(source, symbol, lot, basis):
+    planner_body(source, symbol, lot, basis)
+
+
+def cb_refresh():
+    st.session_state["chain_nonce"] = st.session_state.get("chain_nonce", 0) + 1
+
+
+# ============================================================================
 # APP
 # ============================================================================
 st.markdown(STYLE, unsafe_allow_html=True)
-st.title("🧪 HedGEX Historical Strategy Tester")
-st.caption("Replay a position or strategy between any two timestamps. Data is fetched only when you press the button.")
+with st.sidebar:
+    app_mode = st.radio("Mode", ["Historical replay", "Plan live"], horizontal=True, key="app_mode",
+                        help="Historical replay tests a strategy on past data. Plan live prices a new trade from the live option chain. "
+                             "Nothing is ever sent to the exchange.")
+if app_mode == "Plan live":
+    st.title("🎯 HedGEX Live Trade Planner")
+    st.caption("Build a strategy on live prices and see payoff, Greeks and risk before you trade. Plan only, no orders are sent.")
+else:
+    st.title("🧪 HedGEX Historical Strategy Tester")
+    st.caption("Replay a position or strategy between any two timestamps. Data is fetched only when you press the button.")
 
 if "leg_ids" not in st.session_state:
     st.session_state["leg_ids"] = []
@@ -1178,7 +1797,7 @@ st.session_state.setdefault("res", None)
 st.session_state.setdefault("tpl", "Choose a template")
 
 with st.sidebar:
-    source_label = st.radio("Data source", ["Live (Dhan)", "Simulated (no API)"], horizontal=True,
+    source_label = st.radio("Data source", ["Live (Dhan)", "Simulated (no API)"], horizontal=True, key="data_source",
                             help="Simulated uses generated prices in the same shape as Dhan. Use it to test the layout.")
     source = "live" if source_label.startswith("Live") else "sim"
     if source == "live":
@@ -1201,25 +1820,38 @@ with st.sidebar:
     lot = st.number_input("Lot size (qty per lot)", min_value=1, step=1, value=SYMBOLS[symbol]["lot"],
                           key=f"lot_{symbol}", help="Change this if the exchange revises the lot size.")
 
-    st.subheader("2. Entry and exit")
-    c1, c2 = st.columns(2)
-    entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today())
-    entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60)
-    exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today())
-    exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60)
-    interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
-                            format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
-    fc1, fc2 = st.columns(2)
-    fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
-                     help="Open is the price at the bar time. Close is the price at the end of that bar.")
-    estimate = fc2.radio("Uncovered bars", ["Real only", "Estimate", "Carry"], horizontal=True,
-                         help="Real only uses Dhan prices exclusively and stops with a message if a bar has none. "
-                              "Estimate fills gaps with Black-Scholes (ATM IV). Carry repeats the last real price.")
+    if app_mode == "Historical replay":
+        st.subheader("2. Entry and exit")
+        c1, c2 = st.columns(2)
+        entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today())
+        entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60)
+        exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today())
+        exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60)
+        interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
+                                format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
+        fc1, fc2 = st.columns(2)
+        fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
+                         help="Open is the price at the bar time. Close is the price at the end of that bar.")
+        estimate = fc2.radio("Uncovered bars", ["Real only", "Estimate", "Carry"], horizontal=True,
+                             help="Real only uses Dhan prices exclusively and stops with a message if a bar has none. "
+                                  "Estimate fills gaps with Black-Scholes (ATM IV). Carry repeats the last real price.")
+    else:
+        st.subheader("2. Live settings")
+        entry_date = now_ist().date()
+        basis = st.radio("Entry price", ["Mid", "Last", "Bid/Ask"], horizontal=True, key="plan_basis",
+                         help="Mid is halfway between bid and ask. Last is the last traded price. "
+                              "Bid/Ask is what you would get filling at the market: buys at the ask, sells at the bid.")
+        auto = st.radio("Auto refresh", ["Off", "30 s", "60 s"], horizontal=True, key="plan_auto")
+        st.button("Refresh prices now", on_click=cb_refresh, width="stretch")
 
     st.subheader("3. Legs")
     st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES), key="tpl", on_change=cb_template)
     render_leg_editor(symbol, entry_date)
-    go_btn = st.button("Fetch and replay", type="primary", width="stretch")
+    go_btn = st.button("Fetch and replay", type="primary", width="stretch") if app_mode == "Historical replay" else False
+
+if app_mode == "Plan live":
+    {"Off": planner_static, "30 s": planner_30, "60 s": planner_60}[auto](source, symbol, int(lot), basis)
+    st.stop()
 
 if go_btn:
     cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
