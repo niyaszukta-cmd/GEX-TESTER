@@ -569,6 +569,8 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
     capped = exit_dt > last_exp
     exit_eff = min(exit_dt, last_exp)
     calls0 = _net_store()["calls"]
+    diag: List[dict] = []
+    st.session_state["diag"] = diag
 
     # 1) ATM call bars per leg and day: spot, ATM strike per bar, time grid, IV
     days = [cfg["entry_date"] + timedelta(days=k) for k in range((exit_eff.date() - cfg["entry_date"]).days + 1)]
@@ -652,10 +654,15 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                 f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
                                           interval, L["flag"], code_d), L["opt"])
                 if f.empty:
+                    diag.append(dict(leg=L["i"] + 1, day=f"{d:%d %b}", flag=f"{L['flag']} {code_d}", offset=strike_str(off),
+                                     rows=0, held_strike_rows=0))
                     if off != 0:
                         dead[sg] = abs(off)      # farther strikes on this side will be empty too
                     continue
+                n_all = len(f)
                 f = f[f["strike"] == L["K"]]
+                diag.append(dict(leg=L["i"] + 1, day=f"{d:%d %b}", flag=f"{L['flag']} {code_d}", offset=strike_str(off),
+                                 rows=n_all, held_strike_rows=len(f)))
                 if len(f):
                     parts.append(f[["ts", "open", "close"]])
             # rescue: bars still without the held strike. The rolling ATM can differ by one step between the
@@ -673,9 +680,38 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                     log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)} (filling gaps)")
                     f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
                                               interval, L["flag"], code_d), L["opt"])
+                    n_all = len(f)
                     f = f[(f["strike"] == L["K"]) & (f["ts"].isin(set(gap["ts"])))]
+                    diag.append(dict(leg=L["i"] + 1, day=f"{d:%d %b}", flag=f"{L['flag']} {code_d} (gap fill)",
+                                     offset=strike_str(off), rows=n_all, held_strike_rows=len(f)))
                     if len(f):
                         parts.append(f[["ts", "open", "close"]])
+            # second rescue: the last weekly expiry of a month is also the monthly expiry, and Dhan may serve
+            # that contract under the other expiry flag. Try it for the bars that are still missing.
+            have = set(pd.concat(parts)["ts"]) if parts else set()
+            gap = atm_df[(atm_df["ts"] <= L["end_dt"]) & (~atm_df["ts"].isin(have))]
+            alt = "MONTH" if L["flag"] == "WEEK" else "WEEK"
+            if len(gap) and (alt == "MONTH" or SYMBOLS[sym]["weekly"]):
+                lst = expiry_list(alt, d, 8, sym)
+                if L["expiry"] in lst:                       # exact same expiry date, never a neighbouring contract
+                    alt_code = lst.index(L["expiry"]) + 1
+                    want = set()
+                    for stk in gap["strike"]:
+                        o = int(round((L["K"] - stk) / step))
+                        want |= {o - 1, o, o + 1}
+                    gts = set(gap["ts"])
+                    for off in sorted(want, key=abs):
+                        if abs(off) > MAX_OFFSET:
+                            continue
+                        log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)} ({alt.lower()} series)")
+                        f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
+                                                  interval, alt, alt_code), L["opt"])
+                        n_all = len(f)
+                        f = f[(f["strike"] == L["K"]) & (f["ts"].isin(gts))]
+                        diag.append(dict(leg=L["i"] + 1, day=f"{d:%d %b}", flag=f"{alt} {alt_code} (other series)",
+                                         offset=strike_str(off), rows=n_all, held_strike_rows=len(f)))
+                        if len(f):
+                            parts.append(f[["ts", "open", "close"]])
         data = (pd.concat(parts).drop_duplicates("ts").set_index("ts") if parts
                 else pd.DataFrame(columns=["open", "close"], dtype=float))
         p = np.array(data[fill].reindex(ts_arr), dtype=float) if len(data) else np.full(len(grid), np.nan)
@@ -1977,6 +2013,12 @@ if go_btn:
         st.session_state["res"] = None
         status.update(label="Dhan request failed", state="error")
         st.error(f"{e} Nothing was cached for the failed request, so you can press the button again.")
+
+if st.session_state.get("diag"):
+    with st.expander("Data diagnostics (what was requested from Dhan)", expanded=st.session_state.get("res") is None):
+        st.dataframe(pd.DataFrame(st.session_state["diag"]), hide_index=True, width="stretch")
+        st.caption("rows is how many bars Dhan returned for that rolling strike series. held_strike_rows is how many of "
+                   "those were your exact strike. Send this table if bars are still missing.")
 
 R = st.session_state["res"]
 if R is None:
