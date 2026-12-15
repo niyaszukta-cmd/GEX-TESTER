@@ -562,6 +562,8 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             raise ReplayError(f"Leg {i + 1}: expiry {expiry:%d %b %Y} is before the entry date.")
         legs.append(dict(i=i, act=s["act"], type=s["type"], opt="CALL" if s["type"] == "CE" else "PUT",
                          mode=s["mode"], val=float(s["val"]), lots=int(s["lots"]), flag=flag, expiry=expiry,
+                         pxm=s.get("pxm", "Market"), pxv=float(s.get("pxv") or 0), pxe=s.get("pxe", "Market"),
+                         pxx=float(s.get("pxx") or 0),
                          exp_close=datetime.combine(expiry, dtime(15, 30))))
     last_exp = max(L["exp_close"] for L in legs)
     capped = exit_dt > last_exp
@@ -708,6 +710,15 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         p = pd.Series(p).ffill().bfill().to_numpy(copy=True)
         if not np.isfinite(p).all():
             raise ReplayError(f"No price data for leg {L['i'] + 1} ({L['K']} {L['type']}).")
+        L["man_entry"] = L["man_exit"] = False
+        if L["pxm"] == "Manual":
+            if L["pxv"] <= 0:
+                raise ReplayError(f"Leg {L['i'] + 1}: enter a manual entry price above zero.")
+            p[0], est[0], L["man_entry"] = L["pxv"], False, True
+        if L["pxe"] == "Manual":
+            if L["pxx"] <= 0:
+                raise ReplayError(f"Leg {L['i'] + 1}: enter a manual exit price above zero.")
+            p[end_idx:], est[end_idx], L["man_exit"] = L["pxx"], False, True
         L.update(prices=p, est=est, end_idx=end_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
                  name=f"{sym} {L['K']} {L['type']} {L['expiry']:%d %b}", frames=None)
 
@@ -821,6 +832,8 @@ def render_legs(R: dict):
         pl = L["sign"] * (L["prices"][-1] - L["prices"][0]) * L["qty"]
         w = abs(pl) / mx * 100
         tag = '<span class="hx-mini warn">expired</span>' if L["expired"] else ""
+        tag += '<span class="hx-mini warn">manual entry</span>' if L.get("man_entry") else ""
+        tag += '<span class="hx-mini warn">manual exit</span>' if L.get("man_exit") else ""
         est = f'<span class="hx-mini">{int(L["est"].sum())} est.</span>' if L["est"].any() else ""
         out.append(
             f'<div class="hx-leg {L["act"].lower()}"><div class="top">{badge(L["act"])}'
@@ -955,10 +968,12 @@ def render_fills(R: dict):
     rows = []
     for t, _, L, ev, act, px, est in fills_rows(R):
         rows.append([f"{t:%d %b %Y}", f"{t:%H:%M}", f'<span class="hx-ev {ev.lower()}">{ev}</span>', badge(act),
-                     esc(L["name"]), esc(L["sel"]), f"{L['qty']:,}", f"{px:,.2f}{'*' if est else ''}",
+                     esc(L["name"]), esc(L["sel"]), f"{L['qty']:,}", f"{px:,.2f}{'*' if est else ''}{'†' if ((ev == 'Entry' and L.get('man_entry')) or (ev != 'Entry' and L.get('man_exit'))) else ''}",
                      money(px * L["qty"])])
     st.markdown(html_table(["Date", "Time", "Event", "Action", "Instrument", "Selection", "Qty", "Price", "Value"], rows,
                            ["l", "l", "l", "l", "l", "l", "r", "r", "r"]), unsafe_allow_html=True)
+    if any(L.get("man_entry") or L.get("man_exit") for L in R["legs"]):
+        st.caption("† Price typed in manually, not taken from Dhan.")
     if any(r[6] for r in fills_rows(R)):
         st.caption("* Price estimated with Black-Scholes because Dhan does not serve that strike on this bar.")
     lr = []
@@ -1069,6 +1084,7 @@ TEMPLATES = {
     "Single leg":       [("BUY", "CE", 1, "ATM offset", 0)],
 }
 MODES = ["ATM offset", "Fixed strike", "Closest premium"]
+PX_LIVE = ["Plan default", "Bid/Ask", "Mid", "Last", "Manual"]
 VAL_DEFAULT = {"ATM offset": 0.0, "Fixed strike": 0.0, "Closest premium": 100.0}
 
 
@@ -1111,8 +1127,11 @@ def cb_delete(lid):
 def cb_duplicate(lid):
     ss = st.session_state
     mode = ss[f"mode_{lid}"]
-    _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
-             exp=ss[f"exp_{lid}"], after=lid)
+    new = _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
+                   exp=ss[f"exp_{lid}"], after=lid)
+    for k in ("pxm_l", "pxm_h", "pxe_h", "pxv", "pxx"):
+        if f"{k}_{lid}" in ss:
+            ss[f"{k}_{new}"] = ss[f"{k}_{lid}"]
 
 
 def cb_template():
@@ -1134,12 +1153,16 @@ def cb_clear():
 
 def collect_specs() -> List[dict]:
     ss = st.session_state
+    live = ss.get("app_mode") == "Plan live"
     out = []
     for lid in ss.get("leg_ids", []):
         mode = ss[f"mode_{lid}"]
         out.append(dict(act=ss[f"act_{lid}"], type=ss[f"typ_{lid}"], exp=ss[f"exp_{lid}"],
                         cdate=ss.get(f"cdate_{lid}"), mode=mode, val=ss.get(f"val_{lid}_{mode}", 0.0),
-                        lots=ss[f"lots_{lid}"]))
+                        lots=ss[f"lots_{lid}"],
+                        pxm=ss.get(f"pxm_l_{lid}" if live else f"pxm_h_{lid}", "Plan default" if live else "Market"),
+                        pxv=float(ss.get(f"pxv_{lid}", 0.0) or 0.0),
+                        pxe=ss.get(f"pxe_h_{lid}", "Market"), pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0)))
     return out
 
 
@@ -1199,6 +1222,30 @@ def render_leg_editor(symbol: str, entry_date: date):
                     ss[f"val_{lid}_{mode}"] = VAL_DEFAULT[mode]
                 v1.number_input("Target premium (₹)", key=f"val_{lid}_{mode}", step=5.0, format="%g")
             v2.number_input("Lots", min_value=1, step=1, key=f"lots_{lid}")
+            if ss.get("app_mode") == "Plan live":
+                ss.setdefault(f"pxm_l_{lid}", "Plan default")
+                ss.setdefault(f"pxv_{lid}", 0.0)
+                p1, p2 = st.columns(2)
+                p1.selectbox("Entry price", PX_LIVE, key=f"pxm_l_{lid}",
+                             help="Plan default follows the 'Entry price' setting above. Bid/Ask means buys at the ask and "
+                                  "sells at the bid. Manual lets you type the price you expect to get.")
+                if ss[f"pxm_l_{lid}"] == "Manual":
+                    p2.number_input("Price (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxv_{lid}")
+            else:
+                ss.setdefault(f"pxm_h_{lid}", "Market")
+                ss.setdefault(f"pxe_h_{lid}", "Market")
+                ss.setdefault(f"pxv_{lid}", 0.0)
+                ss.setdefault(f"pxx_{lid}", 0.0)
+                p1, p2 = st.columns(2)
+                p1.selectbox("Entry price", ["Market", "Manual"], key=f"pxm_h_{lid}",
+                             help="Market uses the Dhan bar price. Manual lets you type your own fill. "
+                                  "Dhan history has no bid or ask, so those are only available in Plan live.")
+                if ss[f"pxm_h_{lid}"] == "Manual":
+                    p2.number_input("Entry (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxv_{lid}")
+                q1, q2 = st.columns(2)
+                q1.selectbox("Exit price", ["Market", "Manual"], key=f"pxe_h_{lid}")
+                if ss[f"pxe_h_{lid}"] == "Manual":
+                    q2.number_input("Exit (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxx_{lid}")
     b1, b2 = st.columns([3, 1])
     b1.button("＋ Add a leg", on_click=cb_add, width="stretch", disabled=len(ss["leg_ids"]) >= 8,
               help="Up to 8 legs")
@@ -1316,6 +1363,12 @@ def _norm_iv(v) -> float:
     return v / 100.0 if v > 3 else v     # Dhan reports IV in percent
 
 
+def plan_ref_date() -> date:
+    """Date used to pick 'Weekly 1' etc. After the 15:30 close an expiring contract is gone, so look from tomorrow."""
+    n = now_ist()
+    return n.date() if n.time() < dtime(15, 30) else n.date() + timedelta(days=1)
+
+
 def _expiry_dt(d: date) -> datetime:
     return IST.localize(datetime(d.year, d.month, d.day, 15, 30))
 
@@ -1329,7 +1382,7 @@ def expiries_cached(source: str, symbol: str, day_key: str) -> List[date]:
         if not out:
             raise RuntimeError("Dhan returned no expiry list for this underlying.")
         return out
-    today = now_ist().date()
+    today = date.fromisoformat(day_key)
     out = set(expiry_list("MONTH", today, 4, symbol))
     if SYMBOLS[symbol]["weekly"]:
         out |= set(expiry_list("WEEK", today, 6, symbol))
@@ -1403,7 +1456,7 @@ def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str
     if not specs:
         raise PlanError("Add at least one leg.")
     now = now_ist()
-    today = now.date()
+    today = plan_ref_date()
     listed = expiries_cached(source, symbol, today.isoformat())
     resolved = []
     for sp in specs:
@@ -1436,9 +1489,15 @@ def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str
         o = opts[(K, typ)]
         act = sp["act"]
         bid, ask, ltp = o["bid"], o["ask"], o["ltp"]
-        if basis == "Last":
+        pm = sp.get("pxm") or "Plan default"
+        bas = basis if pm == "Plan default" else pm
+        if bas == "Manual":
+            px = float(sp.get("pxv") or 0)
+            if px <= 0:
+                raise PlanError(f"Enter a manual price above zero for {symbol} {K} {typ} {d:%d %b}.")
+        elif bas == "Last":
             px = ltp
-        elif basis == "Bid/Ask":
+        elif bas == "Bid/Ask":
             px = (ask if act == "BUY" else bid) or ltp
         else:
             px = (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
@@ -1452,7 +1511,7 @@ def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str
         mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
         legs.append(dict(act=act, typ=typ, K=K, expiry=d, lots=int(sp["lots"]), qty=int(sp["lots"]) * lot,
                          sign=1 if act == "BUY" else -1, px=float(px), bid=bid, ask=ask, ltp=ltp, iv=iv, T=T,
-                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv,
+                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv, src=bas,
                          spread=((ask - bid) / mid * 100.0) if mid > 0 else None,
                          name=f"{symbol} {K} {typ} {d:%d %b}"))
     # ATM IV of the earliest expiry, used for the probability estimate
@@ -1517,6 +1576,10 @@ def plan_checks(plan: dict, st_: dict) -> List[Tuple[str, str]]:
             out.append(("warn", f"{L['name']}: no bid on a short leg. You may not get a fill at this price."))
         if L["oi"] < 500:
             out.append(("warn", f"{L['name']}: open interest is only {L['oi']:,}. Liquidity is thin."))
+        if L["src"] == "Manual":
+            ref = (L["bid"] + L["ask"]) / 2.0 if L["bid"] > 0 and L["ask"] > 0 else L["ltp"]
+            if ref > 0 and abs(L["px"] - ref) / ref > 0.10:
+                out.append(("warn", f"{L['name']}: your manual price {L['px']:,.2f} is {abs(L['px'] - ref) / ref * 100:.0f}% away from the live price {ref:,.2f}."))
         if L["approx_iv"]:
             out.append(("info", f"{L['name']}: Dhan gave no IV, so 15% was assumed for the Greeks and scenarios."))
         if 0 < L["T"] * 365 < 1:
@@ -1590,6 +1653,8 @@ def cb_load_plan():
         st.session_state["symbol"] = pl["symbol"]
     for sp in pl["legs"]:
         lid = _new_leg(sp["act"], sp["type"], 1, sp["mode"], sp["val"], sp["lots"], exp=sp["exp"])
+        st.session_state[f"pxm_l_{lid}"] = sp.get("pxm") if sp.get("pxm") in PX_LIVE else "Plan default"
+        st.session_state[f"pxv_{lid}"] = float(sp.get("pxv") or 0.0)
         if sp.get("cdate"):
             try:
                 cd = date.fromisoformat(sp["cdate"])
@@ -1688,7 +1753,7 @@ def render_plan(plan: dict, stt: dict):
         out.append(
             f'<div class="hx-leg {L["act"].lower()}"><div class="top">{badge(L["act"])}<span class="nm">{esc(L["name"])}</span></div>'
             f'<div class="px"><span>{L["px"]:,.2f}</span><span class="arr">bid {L["bid"]:,.2f} / ask {L["ask"]:,.2f}</span>'
-            f'<span class="qty">{L["lots"]} lot · {L["qty"]} qty · IV {L["iv"] * 100:.1f}% · spread {sp} · OI {L["oi"]:,}</span></div>'
+            f'<span class="qty">{L["lots"]} lot · {L["qty"]} qty · price: {L["src"].lower()} · IV {L["iv"] * 100:.1f}% · spread {sp} · OI {L["oi"]:,}</span></div>'
             f'<div class="pl {cls(val)}">{money(val, True)}</div>'
             f'<div class="hx-ev">{"Credit" if val >= 0 else "Debit"} at entry</div></div>')
     st.markdown(f'<div class="hx-legs">{"".join(out)}</div>', unsafe_allow_html=True)
@@ -1748,7 +1813,7 @@ def render_plan(plan: dict, stt: dict):
         st.caption(f"Chain for the {min(plan['chains']):%d %b} expiry. Bold prices are your legs. ◀ marks ATM.")
     with tf:
         df = pd.DataFrame([{"Action": L["act"], "Contract": L["name"], "Lots": L["lots"], "Qty": L["qty"],
-                            "Entry price": round(L["px"], 2), "Bid": L["bid"], "Ask": L["ask"], "IV %": round(L["iv"] * 100, 2),
+                            "Entry price": round(L["px"], 2), "Price basis": L["src"], "Bid": L["bid"], "Ask": L["ask"], "IV %": round(L["iv"] * 100, 2),
                             "OI": L["oi"], "Premium (₹)": round(-L["sign"] * L["px"] * L["qty"], 0)} for L in plan["legs"]])
         st.dataframe(df, hide_index=True, width="stretch")
         st.download_button("Download legs as CSV", df.to_csv(index=False).encode(), "plan_legs.csv", "text/csv")
@@ -1880,7 +1945,7 @@ with st.sidebar:
                                   "Estimate fills gaps with Black-Scholes from ATM IV.")
     else:
         st.subheader("2. Live settings")
-        entry_date = now_ist().date()
+        entry_date = plan_ref_date()
         basis = st.radio("Entry price", ["Mid", "Last", "Bid/Ask"], horizontal=True, key="plan_basis",
                          help="Mid is halfway between bid and ask. Last is the last traded price. "
                               "Bid/Ask is what you would get filling at the market: buys at the ask, sells at the bid.")
