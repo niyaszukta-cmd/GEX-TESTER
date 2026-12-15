@@ -61,7 +61,8 @@ SYMBOLS = {
 # NSE moved index expiries from Thursday to Tuesday. Change here if you need
 # a different switch date for older back tests.
 EXPIRY_ERA_CUTOFF = date(2025, 9, 1)
-MAX_OFFSET = 25              # farthest strike offset we ask Dhan for (it may return less, handled below)
+SCAN_OFFSET = 25             # strikes scanned each side when searching for a target premium
+UI_MAX_OFFSET = 100          # limit of the 'Steps from ATM' box only; a fixed strike has no limit
 SIM_MAX_OFFSET = 10          # the simulated source mimics a narrower band, to exercise the fallback
 DHAN_MIN_INTERVAL = 0.25     # about 4 calls per second, inside the 5/s Data API limit
 TOKEN_REFRESH_MARGIN = timedelta(hours=2)
@@ -625,7 +626,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         else:
             log(f"Leg {L['i'] + 1}: scanning strikes for a premium near {L['val']:g}")
             best = None
-            for off in range(-MAX_OFFSET, MAX_OFFSET + 1):
+            for off in range(-SCAN_OFFSET, SCAN_OFFSET + 1):
                 f = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), strike_str(off), L["opt"],
                                           interval, L["flag"], code0), L["opt"])
                 f = f[f["ts"] == t0]
@@ -647,7 +648,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             tried = set()
             for off in offs:
                 sg = 1 if off > 0 else -1
-                if abs(off) > MAX_OFFSET or (off != 0 and dead[sg] is not None and abs(off) >= dead[sg]):
+                if off != 0 and dead[sg] is not None and abs(off) >= dead[sg]:
                     continue
                 log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)}")
                 tried.add(off)
@@ -675,8 +676,6 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                     o = int(round((L["K"] - stk) / step))
                     want |= {o - 2, o - 1, o + 1, o + 2}
                 for off in sorted(want - tried, key=abs):
-                    if abs(off) > MAX_OFFSET:
-                        continue
                     log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)} (filling gaps)")
                     f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
                                               interval, L["flag"], code_d), L["opt"])
@@ -701,8 +700,6 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                         want |= {o - 1, o, o + 1}
                     gts = set(gap["ts"])
                     for off in sorted(want, key=abs):
-                        if abs(off) > MAX_OFFSET:
-                            continue
                         log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)} ({alt.lower()} series)")
                         f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
                                                   interval, alt, alt_code), L["opt"])
@@ -725,13 +722,6 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         est = np.zeros(len(grid), dtype=bool)
         L["missing"] = int(miss.sum())
         if miss.any():
-            if cfg["estimate"] == "Real only":
-                shown = ", ".join(f"{t:%d %b %H:%M}" for t in miss_ts[:8]) + (" ..." if len(miss_ts) > 8 else "")
-                raise ReplayError(
-                    f"Dhan returned no price row for leg {L['i'] + 1} ({L['K']} {L['type']}) on {len(miss_ts)} bar(s): {shown}. "
-                    "For a strike within about 25 steps of ATM, bars like these usually had no trade in that interval "
-                    "(common for far strikes). Choose 'Last traded' to hold the last real traded price on those bars, "
-                    "or use a longer bar interval such as 15 minutes.")
             if cfg["estimate"] == "Estimate":
                 for j in np.where(miss)[0]:
                     T = max(0.0, (L["exp_close"] - ts_arr.iloc[j]).total_seconds() / (365 * 86400))
@@ -739,13 +729,21 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                         p[j] = _bs_est(L["opt"], float(grid.iloc[j]["spot"]), L["K"], T, float(iv_all[j]))
                         est[j] = True
             else:
-                p[miss] = np.nan     # Last traded: hold the last real traded price
+                p[miss] = np.nan     # Real only: hold the last real traded price on bars with no row
         if L["expired"] and end_idx >= 0 and np.isfinite(pc[end_idx]):
             p[end_idx], est[end_idx] = pc[end_idx], False   # settlement uses the last bar close
         p[~valid] = np.nan
         p = pd.Series(p).ffill().bfill().to_numpy(copy=True)
         if not np.isfinite(p).all():
-            raise ReplayError(f"No price data for leg {L['i'] + 1} ({L['K']} {L['type']}).")
+            raise ReplayError(
+                f"Dhan returned no price at all for leg {L['i'] + 1} ({L['K']} {L['type']} {L['expiry']:%d %b}) on the selected "
+                "dates. Dhan's rolling data only serves strikes within a band around ATM, and how wide that band is depends on "
+                "the expiry and the day, so this strike is not available for these dates. At your entry bar the ATM strike "
+                f"was {L['atm_entry']}, so check that the strike you entered is near the index level on those dates. "
+                "Open 'Data diagnostics' to see what was requested.")
+        held = miss & ~est
+        L["held_n"] = int(held.sum())
+        L["held_ts"] = [f"{t:%d %b %H:%M}" for t in ts_arr[held]][:6]
         L["man_entry"] = L["man_exit"] = False
         if L["pxm"] == "Manual":
             if L["pxv"] <= 0:
@@ -1119,7 +1117,7 @@ TEMPLATES = {
     "Calendar spread":  [("SELL", "CE", 1, "ATM offset", 0), ("BUY", "CE", 2, "ATM offset", 0)],
     "Single leg":       [("BUY", "CE", 1, "ATM offset", 0)],
 }
-MODES = ["ATM offset", "Fixed strike", "Closest premium"]
+MODES = ["Fixed strike", "ATM offset", "Closest premium"]
 PX_LIVE = ["Plan default", "Bid/Ask", "Mid", "Last", "Manual"]
 VAL_DEFAULT = {"ATM offset": 0.0, "Fixed strike": 0.0, "Closest premium": 100.0}
 
@@ -1129,7 +1127,14 @@ def _exp_token(code: int) -> str:
     return f"{'Weekly' if SYMBOLS[sym]['weekly'] else 'Monthly'} {code}"
 
 
-def _new_leg(act="BUY", typ="CE", code=1, mode="ATM offset", val=0.0, lots=1, exp=None, after=None):
+def _base_strike(symbol: str) -> float:
+    step = SYMBOLS[symbol]["step"]
+    return float(round(SYMBOLS[symbol]["base"] / step) * step)
+
+
+def _new_leg(act="BUY", typ="CE", code=1, mode="Fixed strike", val=0.0, lots=1, exp=None, after=None):
+    if mode == "Fixed strike" and not val:
+        val = _base_strike(st.session_state.get("symbol", "NIFTY"))
     lid = st.session_state.get("leg_seq", 0) + 1
     st.session_state["leg_seq"] = lid
     st.session_state[f"act_{lid}"] = act
@@ -1152,7 +1157,7 @@ def _drop_leg_state(lid: int):
 
 
 def cb_add():
-    _new_leg("BUY", "CE", 1, "ATM offset", 0, 1)
+    _new_leg("BUY", "CE", 1, "Fixed strike", 0, 1)
 
 
 def cb_delete(lid):
@@ -1211,6 +1216,13 @@ def render_leg_editor(symbol: str, entry_date: date):
         css.append(f".st-key-legbox_{lid}{{border-left:4px solid {col} !important;}}")
     st.markdown(f"<style>{''.join(css)}</style>", unsafe_allow_html=True)
 
+    if ss.get("_fx_sym") is None:
+        ss["_fx_sym"] = symbol
+    elif ss["_fx_sym"] != symbol:                      # underlying changed: move fixed strikes to the new index level
+        ss["_fx_sym"] = symbol
+        for _l in ss["leg_ids"]:
+            if ss.get(f"mode_{_l}") == "Fixed strike":
+                ss[f"val_{_l}_Fixed strike"] = _base_strike(symbol)
     for n, lid in enumerate(list(ss["leg_ids"]), start=1):
         if ss.get(f"exp_{lid}") not in opts:          # underlying changed, keep a valid choice
             ss[f"exp_{lid}"] = "Weekly 1" if "Weekly 1" in opts else "Monthly 1"
@@ -1235,7 +1247,7 @@ def render_leg_editor(symbol: str, entry_date: date):
             if ss[f"exp_{lid}"] == "Custom date":
                 st.date_input("Expiry date", value=entry_date, key=f"cdate_{lid}", min_value=entry_date)
             _ak = f"val_{lid}_ATM offset"
-            if ss.get(f"mode_{lid}") == "ATM offset" and abs(float(ss.get(_ak, 0) or 0)) > MAX_OFFSET:
+            if ss.get(f"mode_{lid}") == "ATM offset" and abs(float(ss.get(_ak, 0) or 0)) > UI_MAX_OFFSET:
                 # a strike was typed into the steps box: treat it as a fixed strike
                 ss[f"val_{lid}_Fixed strike"] = float(ss[_ak])
                 ss[_ak] = 0.0
@@ -1245,14 +1257,15 @@ def render_leg_editor(symbol: str, entry_date: date):
             v1, v2 = st.columns(2)
             if mode == "ATM offset":
                 v1.number_input("Steps from ATM", key=f"val_{lid}_{mode}", step=1.0, format="%g",
-                                min_value=-float(MAX_OFFSET), max_value=float(MAX_OFFSET),
+                                min_value=-float(UI_MAX_OFFSET), max_value=float(UI_MAX_OFFSET),
                                 help="Number of strikes from ATM: CE +3 is three strikes above spot, PE -3 is three below. "
                                      "To enter an exact strike such as 26300, use 'Fixed strike'.")
             elif mode == "Fixed strike":
                 step = SYMBOLS[symbol]["step"]
                 if f"val_{lid}_{mode}" not in ss:
                     ss[f"val_{lid}_{mode}"] = float(round(SYMBOLS[symbol]["base"] / step) * step)
-                v1.number_input("Strike", key=f"val_{lid}_{mode}", step=float(step), format="%g")
+                v1.number_input("Strike", key=f"val_{lid}_{mode}", step=float(step), format="%g", min_value=1.0,
+                                help="The exact strike to replay. Any listed strike can be entered.")
             else:
                 if f"val_{lid}_{mode}" not in ss:
                     ss[f"val_{lid}_{mode}"] = VAL_DEFAULT[mode]
@@ -1463,7 +1476,8 @@ def dhan_chain(symbol: str, expiry: date) -> dict:
                 continue
             opts[(K, side)] = dict(ltp=float(o.get("last_price") or 0), bid=float(o.get("top_bid_price") or 0),
                                    ask=float(o.get("top_ask_price") or 0), iv=_norm_iv(o.get("implied_volatility")),
-                                   oi=int(o.get("oi") or 0), vol=int(o.get("volume") or 0))
+                                   oi=int(o.get("oi") or 0), vol=int(o.get("volume") or 0),
+                                   sid=str(o.get("security_id") or ""))
     spot = float(d.get("last_price") or 0)
     if not opts or spot <= 0:
         raise RuntimeError(f"Dhan returned an empty option chain for {symbol} {expiry:%d %b %Y}.")
@@ -1547,7 +1561,7 @@ def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str
         mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
         legs.append(dict(act=act, typ=typ, K=K, expiry=d, lots=int(sp["lots"]), qty=int(sp["lots"]) * lot,
                          sign=1 if act == "BUY" else -1, px=float(px), bid=bid, ask=ask, ltp=ltp, iv=iv, T=T,
-                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv, src=bas,
+                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv, src=bas, sid=o.get("sid", ""),
                          spread=((ask - bid) / mid * 100.0) if mid > 0 else None,
                          name=f"{symbol} {K} {typ} {d:%d %b}"))
     # ATM IV of the earliest expiry, used for the probability estimate
@@ -1687,6 +1701,7 @@ def cb_load_plan():
     cb_clear()
     if pl["symbol"] in SYMBOLS:
         st.session_state["symbol"] = pl["symbol"]
+        st.session_state["_fx_sym"] = pl["symbol"]
     for sp in pl["legs"]:
         lid = _new_leg(sp["act"], sp["type"], 1, sp["mode"], sp["val"], sp["lots"], exp=sp["exp"])
         st.session_state[f"pxm_l_{lid}"] = sp.get("pxm") if sp.get("pxm") in PX_LIVE else "Plan default"
@@ -1827,6 +1842,8 @@ def render_plan(plan: dict, stt: dict):
         for kind, msg in checks:
             (st.error if kind == "bad" else st.warning if kind == "warn" else st.info)(msg)
 
+    render_margin(plan, stt)
+
     tc, tf, ts = st.tabs(["Option chain", "Legs table", "Save and load"])
     with tc:
         ch = plan["chains"][min(plan["chains"])]
@@ -1883,6 +1900,133 @@ def render_plan(plan: dict, stt: dict):
             st.caption("No saved plans yet.")
 
 
+# ---- margin (Dhan margin calculator, F&O) ------------------------------------------------
+SCRIP_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def scrip_options(symbol: str) -> pd.DataFrame:
+    """Index option contracts for one underlying from Dhan's public scrip master (security ids)."""
+    r = requests.get(SCRIP_URL, timeout=180)
+    r.raise_for_status()
+    want = {"SEM_EXM_EXCH_ID", "SEM_SMST_SECURITY_ID", "SEM_INSTRUMENT_NAME", "SEM_TRADING_SYMBOL",
+            "SEM_EXPIRY_DATE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE"}
+    df = pd.read_csv(io.StringIO(r.text), usecols=lambda c: c.strip() in want, low_memory=False)
+    df.columns = [c.strip() for c in df.columns]
+    df = df[(df["SEM_INSTRUMENT_NAME"].astype(str).str.strip() == "OPTIDX")
+            & (df["SEM_TRADING_SYMBOL"].astype(str).str.upper().str.startswith(symbol + "-"))]
+    out = pd.DataFrame({"expiry": pd.to_datetime(df["SEM_EXPIRY_DATE"], errors="coerce").dt.date,
+                        "strike": pd.to_numeric(df["SEM_STRIKE_PRICE"], errors="coerce").round().astype("Int64"),
+                        "typ": df["SEM_OPTION_TYPE"].astype(str).str.strip().str.upper(),
+                        "sid": df["SEM_SMST_SECURITY_ID"].astype(str).str.strip()})
+    return out.dropna(subset=["expiry", "strike"]).reset_index(drop=True)
+
+
+def find_security_id(symbol: str, expiry: date, strike: int, typ: str) -> str:
+    df = scrip_options(symbol)
+    m = df[(df["expiry"] == expiry) & (df["strike"] == int(strike)) & (df["typ"] == typ)]
+    return str(m.iloc[0]["sid"]) if len(m) else ""
+
+
+def _parse_margin(j) -> dict:
+    d = (j.get("data") if isinstance(j, dict) and isinstance(j.get("data"), dict) else j) or {}
+    norm = {str(k).lower().replace("_", ""): v for k, v in d.items()} if isinstance(d, dict) else {}
+
+    def pick(*keys):
+        for k in keys:
+            if k in norm:
+                try:
+                    return float(norm[k])
+                except Exception:
+                    pass
+        return None
+    return dict(total=pick("totalmargin"), span=pick("spanmargin", "span"), exposure=pick("exposuremargin", "exposure"),
+                hedge=pick("hedgebenefit"), available=pick("availablebalance", "availablebal"),
+                short=pick("insufficientbalance", "insufficientbal"), brokerage=pick("brokerage"))
+
+
+def dhan_margin(plan: dict, product: str) -> dict:
+    cid = _cfg("DHAN_CLIENT_ID", "1100480354")
+    seg = SYMBOLS[plan["symbol"]]["seg"]
+    scrips = []
+    for L in plan["legs"]:
+        sid = L.get("sid") or find_security_id(plan["symbol"], L["expiry"], L["K"], L["typ"])
+        if not sid:
+            raise RuntimeError(f"No Dhan security id found for {L['name']}, so margin cannot be checked.")
+        scrips.append({"exchangeSegment": seg, "transactionType": L["act"], "quantity": int(L["qty"]),
+                       "productType": product, "securityId": str(sid), "price": round(float(L["px"]), 2),
+                       "triggerPrice": 0})
+    multi_err = ""
+    try:
+        j = _dhan_post("margincalculator/multi", {"dhanClientId": cid, "includePosition": False,
+                                                  "includeOrders": False, "scripList": scrips})
+        res = _parse_margin(j)
+        if res["total"] is not None:
+            return dict(res, mode="strategy", raw=j, note="")
+        multi_err = "the multi-leg response had no total margin"
+    except RuntimeError as e:
+        multi_err = str(e)[:160]
+    # fallback: one call per leg, summed (no hedge benefit between legs)
+    raws, tot = [], dict(total=0.0, span=0.0, exposure=0.0, brokerage=0.0)
+    last = {}
+    for sc in scrips:
+        j = _dhan_post("margincalculator", {"dhanClientId": cid, **sc})
+        raws.append(j)
+        r1 = _parse_margin(j)
+        if r1["total"] is None:
+            raise RuntimeError("Dhan margin response had no total margin. See the raw response below.")
+        for k in tot:
+            tot[k] += r1[k] or 0.0
+        last = r1
+    return dict(tot, hedge=None, available=last.get("available"), short=None, mode="per-leg sum", raw=raws,
+                note=f"Multi-leg margin was not available ({multi_err}). This is the sum of single-leg margins, "
+                     "so it ignores the hedge benefit between legs and is usually higher.")
+
+
+def render_margin(plan: dict, stt: dict):
+    ss = st.session_state
+    st.markdown('<div class="hx-sec">Margin (Dhan)</div>', unsafe_allow_html=True)
+    c1, c2 = st.columns([1, 2])
+    prod_label = c1.radio("Product", ["Positional", "Intraday"], horizontal=True, key="mg_prod")
+    product = "MARGIN" if prod_label == "Positional" else "INTRADAY"
+    sig = (plan["symbol"], prod_label, tuple((L["K"], L["typ"], L["act"], L["qty"], str(L["expiry"])) for L in plan["legs"]))
+    live = plan["source"] == "live"
+    if c2.button("Check margin with Dhan", disabled=not live,
+                 help="Asks Dhan's margin calculator for this exact set of legs. Run it only when you need it."):
+        try:
+            with st.spinner("Asking Dhan for the margin"):
+                ss["_margin"] = dict(sig=sig, res=dhan_margin(plan, product))
+        except Exception as e:
+            ss["_margin"] = None
+            st.error(f"Margin check failed: {e}")
+    if not live:
+        st.caption("Margin needs live Dhan data. It is not available with simulated prices.")
+        return
+    m = ss.get("_margin")
+    if not m:
+        st.caption("Press the button to see SPAN, exposure and the total margin for these legs.")
+        return
+    r = m["res"]
+    if m["sig"] != sig:
+        st.caption("The legs or product changed since this check. Press the button again to refresh.")
+    if r["short"] is None and r["available"] is not None and r["total"] is not None:
+        r = dict(r, short=max(0.0, r["total"] - r["available"]))
+    f = lambda v: money(v) if v is not None else "n/a"
+    cards = [_kpi("Total margin", f(r["total"]), "", f"Method: {r['mode']}"),
+             _kpi("SPAN", f(r["span"]), "", "Exchange risk margin"),
+             _kpi("Exposure", f(r["exposure"]), "", "Exposure margin"),
+             _kpi("Hedge benefit", f(r["hedge"]), "pos" if r["hedge"] else "", "Margin saved by hedged legs"),
+             _kpi("Available balance", f(r["available"]), "", "In your Dhan account"),
+             _kpi("Shortfall", f(r["short"]), "neg" if r["short"] else "", "Zero means enough funds")]
+    if r["total"] and not stt["unl_profit"] and stt["max_p"] > 0:
+        cards.append(_kpi("Return on margin", f"{stt['max_p'] / r['total'] * 100:.1f}%", "", "Max profit over total margin"))
+    st.markdown(f'<div class="hx-kpis">{"".join(cards)}</div>', unsafe_allow_html=True)
+    if r["note"]:
+        st.warning(r["note"])
+    with st.expander("Raw Dhan response"):
+        st.json(r["raw"])
+
+
 def planner_body(source: str, symbol: str, lot: int, basis: str):
     ss = st.session_state
     if ss.pop("_loaded", False):
@@ -1934,8 +2078,8 @@ else:
 
 if "leg_ids" not in st.session_state:
     st.session_state["leg_ids"] = []
-    for act, typ, code, mode, val in TEMPLATES["Short straddle"]:
-        _new_leg(act, typ, code, mode, val, 1)
+    for typ in ("CE", "PE"):
+        _new_leg("SELL", typ, 1, "Fixed strike", 0, 1)
 st.session_state.setdefault("res", None)
 st.session_state.setdefault("tpl", "Choose a template")
 
@@ -1975,10 +2119,10 @@ with st.sidebar:
         fc1, fc2 = st.columns(2)
         fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
                          help="Open is the price at the bar time. Close is the price at the end of that bar.")
-        estimate = fc2.radio("Uncovered bars", ["Real only", "Last traded", "Estimate"], horizontal=True,
-                             help="Real only stops and lists the bars where Dhan has no price row. "
-                                  "Last traded holds the last real traded price on bars with no trade (it never invents a price). "
-                                  "Estimate fills gaps with Black-Scholes from ATM IV.")
+        estimate = fc2.radio("Uncovered bars", ["Real only", "Estimate"], horizontal=True,
+                             help="Real only uses Dhan prices and nothing else. On a bar where Dhan has no row for your strike "
+                                  "(no trade in that interval) the last traded price is held and the bar is listed below the legs. "
+                                  "Estimate fills such bars with a Black-Scholes price from ATM IV.")
     else:
         st.subheader("2. Live settings")
         entry_date = plan_ref_date()
@@ -2032,6 +2176,11 @@ if R["skipped"]:
 if R["est_total"]:
     st.warning(f"{R['est_total']} bar(s) were priced with a Black-Scholes estimate because the held strike was outside "
                "the strike range Dhan returned for those bars. They are shaded amber on the chart and marked * in the fills.")
+
+for L in R["legs"]:
+    if L.get("held_n"):
+        st.info(f"Leg {L['i'] + 1} ({L['name']}): Dhan had no trade for this strike on {L['held_n']} bar(s), so the last "
+                f"traded price was held there ({', '.join(L['held_ts'])}{' ...' if L['held_n'] > 6 else ''}).")
 
 render_header(R)
 render_hero(R)
