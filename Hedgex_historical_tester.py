@@ -462,11 +462,30 @@ def sim_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
 # ============================================================================
 # CACHED FETCH + PARSING
 # ============================================================================
+class _EmptyData(Exception):
+    """Raised so that an empty Dhan answer is never cached (it may be a hiccup)."""
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=4000)
+def _fetch_inner(source: str, symbol: str, day: str, strike: str, opt: str,
+                 interval: str, flag: str, code: int, bucket: int) -> dict:
+    fn = sim_rolling if source == "sim" else dhan_rolling
+    out = fn(symbol, day, strike, opt, interval, flag, code)
+    if not out:
+        raise _EmptyData()
+    return out
+
+
 def fetch_cached(source: str, symbol: str, day: str, strike: str, opt: str,
                  interval: str, flag: str, code: int) -> dict:
-    fn = sim_rolling if source == "sim" else dhan_rolling
-    return fn(symbol, day, strike, opt, interval, flag, code)
+    """Cached day of bars. Today's data is re-fetched every minute and yesterday's every hour, because a
+    day that is still running (or just ended) grows; older days are cached for hours. Empty answers are not cached."""
+    age = (now_ist().date() - date.fromisoformat(day)).days
+    bucket = int(time.time() // 60) if age <= 0 else (int(time.time() // 3600) if age == 1 else 0)
+    try:
+        return _fetch_inner(source, symbol, day, strike, opt, interval, flag, code, bucket)
+    except _EmptyData:
+        return {}
 
 
 def to_frame(data: dict, opt: str) -> pd.DataFrame:
@@ -621,11 +640,13 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         for d, (code_d, atm_df) in L["frames"].items():
             offs = sorted(set(((L["K"] - atm_df["strike"]) / step).round().astype(int)), key=abs)
             dead = {1: None, -1: None}     # nearest offset Dhan returned nothing for, per side
+            tried = set()
             for off in offs:
                 sg = 1 if off > 0 else -1
                 if abs(off) > MAX_OFFSET or (off != 0 and dead[sg] is not None and abs(off) >= dead[sg]):
                     continue
                 log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)}")
+                tried.add(off)
                 f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
                                           interval, L["flag"], code_d), L["opt"])
                 if f.empty:
@@ -635,6 +656,24 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                 f = f[f["strike"] == L["K"]]
                 if len(f):
                     parts.append(f[["ts", "open", "close"]])
+            # rescue: bars still without the held strike. The rolling ATM can differ by one step between the
+            # ATM call series and the series we read, so look at the neighbouring offsets for those bars only.
+            have = set(pd.concat(parts)["ts"]) if parts else set()
+            gap = atm_df[(atm_df["ts"] <= L["end_dt"]) & (~atm_df["ts"].isin(have))]
+            if len(gap):
+                want = set()
+                for stk in gap["strike"]:
+                    o = int(round((L["K"] - stk) / step))
+                    want |= {o - 2, o - 1, o + 1, o + 2}
+                for off in sorted(want - tried, key=abs):
+                    if abs(off) > MAX_OFFSET:
+                        continue
+                    log(f"Leg {L['i'] + 1} {L['K']} {L['type']}: {d:%d %b} {strike_str(off)} (filling gaps)")
+                    f = to_frame(fetch_cached(src, sym, d.isoformat(), strike_str(off), L["opt"],
+                                              interval, L["flag"], code_d), L["opt"])
+                    f = f[(f["strike"] == L["K"]) & (f["ts"].isin(set(gap["ts"])))]
+                    if len(f):
+                        parts.append(f[["ts", "open", "close"]])
         data = (pd.concat(parts).drop_duplicates("ts").set_index("ts") if parts
                 else pd.DataFrame(columns=["open", "close"], dtype=float))
         p = np.array(data[fill].reindex(ts_arr), dtype=float) if len(data) else np.full(len(grid), np.nan)
@@ -644,14 +683,17 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         valid = (ts_arr <= L["end_dt"]).to_numpy()
         end_idx = int(valid.sum() - 1)
         miss = np.isnan(p) & valid
+        miss_ts = [t for t in ts_arr[miss]]
         est = np.zeros(len(grid), dtype=bool)
         L["missing"] = int(miss.sum())
         if miss.any():
             if cfg["estimate"] == "Real only":
+                shown = ", ".join(f"{t:%d %b %H:%M}" for t in miss_ts[:8]) + (" ..." if len(miss_ts) > 8 else "")
                 raise ReplayError(
-                    f"Dhan returned no real price for leg {L['i'] + 1} ({L['K']} {L['type']}) on {int(miss.sum())} bar(s). "
-                    "Check the strike is a listed one (use 'Fixed strike' for an exact level such as 26300, "
-                    f"'ATM offset' is limited to ±{MAX_OFFSET} steps), or switch 'Uncovered bars' to Estimate or Carry.")
+                    f"Dhan returned no price row for leg {L['i'] + 1} ({L['K']} {L['type']}) on {len(miss_ts)} bar(s): {shown}. "
+                    "For a strike within about 25 steps of ATM, bars like these usually had no trade in that interval "
+                    "(common for far strikes). Choose 'Last traded' to hold the last real traded price on those bars, "
+                    "or use a longer bar interval such as 15 minutes.")
             if cfg["estimate"] == "Estimate":
                 for j in np.where(miss)[0]:
                     T = max(0.0, (L["exp_close"] - ts_arr.iloc[j]).total_seconds() / (365 * 86400))
@@ -659,7 +701,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                         p[j] = _bs_est(L["opt"], float(grid.iloc[j]["spot"]), L["K"], T, float(iv_all[j]))
                         est[j] = True
             else:
-                p[miss] = np.nan     # Carry: repeat the last real price
+                p[miss] = np.nan     # Last traded: hold the last real traded price
         if L["expired"] and end_idx >= 0 and np.isfinite(pc[end_idx]):
             p[end_idx], est[end_idx] = pc[end_idx], False   # settlement uses the last bar close
         p[~valid] = np.nan
@@ -1832,9 +1874,10 @@ with st.sidebar:
         fc1, fc2 = st.columns(2)
         fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
                          help="Open is the price at the bar time. Close is the price at the end of that bar.")
-        estimate = fc2.radio("Uncovered bars", ["Real only", "Estimate", "Carry"], horizontal=True,
-                             help="Real only uses Dhan prices exclusively and stops with a message if a bar has none. "
-                                  "Estimate fills gaps with Black-Scholes (ATM IV). Carry repeats the last real price.")
+        estimate = fc2.radio("Uncovered bars", ["Real only", "Last traded", "Estimate"], horizontal=True,
+                             help="Real only stops and lists the bars where Dhan has no price row. "
+                                  "Last traded holds the last real traded price on bars with no trade (it never invents a price). "
+                                  "Estimate fills gaps with Black-Scholes from ATM IV.")
     else:
         st.subheader("2. Live settings")
         entry_date = now_ist().date()
@@ -1862,9 +1905,11 @@ if go_btn:
         status.update(label=f"Loaded {len(R['grid'])} bars", state="complete", expanded=False)
         st.session_state["res"] = R
     except ReplayError as e:
+        st.session_state["res"] = None
         status.update(label="Could not run", state="error")
         st.error(str(e))
     except RuntimeError as e:
+        st.session_state["res"] = None
         status.update(label="Dhan request failed", state="error")
         st.error(f"{e} Nothing was cached for the failed request, so you can press the button again.")
 
