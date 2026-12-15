@@ -647,14 +647,19 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         est = np.zeros(len(grid), dtype=bool)
         L["missing"] = int(miss.sum())
         if miss.any():
-            if cfg["estimate"]:
+            if cfg["estimate"] == "Real only":
+                raise ReplayError(
+                    f"Dhan returned no real price for leg {L['i'] + 1} ({L['K']} {L['type']}) on {int(miss.sum())} bar(s). "
+                    "Check the strike is a listed one (use 'Fixed strike' for an exact level such as 26300, "
+                    f"'ATM offset' is limited to ±{MAX_OFFSET} steps), or switch 'Uncovered bars' to Estimate or Carry.")
+            if cfg["estimate"] == "Estimate":
                 for j in np.where(miss)[0]:
                     T = max(0.0, (L["exp_close"] - ts_arr.iloc[j]).total_seconds() / (365 * 86400))
                     if np.isfinite(iv_all[j]):
                         p[j] = _bs_est(L["opt"], float(grid.iloc[j]["spot"]), L["K"], T, float(iv_all[j]))
                         est[j] = True
             else:
-                p[miss] = np.nan
+                p[miss] = np.nan     # Carry: repeat the last real price
         if L["expired"] and end_idx >= 0 and np.isfinite(pc[end_idx]):
             p[end_idx], est[end_idx] = pc[end_idx], False   # settlement uses the last bar close
         p[~valid] = np.nan
@@ -1128,12 +1133,20 @@ def render_leg_editor(symbol: str, entry_date: date):
             st.selectbox("Expiry", opts, key=f"exp_{lid}", format_func=lab)
             if ss[f"exp_{lid}"] == "Custom date":
                 st.date_input("Expiry date", value=entry_date, key=f"cdate_{lid}", min_value=entry_date)
+            _ak = f"val_{lid}_ATM offset"
+            if ss.get(f"mode_{lid}") == "ATM offset" and abs(float(ss.get(_ak, 0) or 0)) > MAX_OFFSET:
+                # a strike was typed into the steps box: treat it as a fixed strike
+                ss[f"val_{lid}_Fixed strike"] = float(ss[_ak])
+                ss[_ak] = 0.0
+                ss[f"mode_{lid}"] = "Fixed strike"
             st.selectbox("Strike selection", MODES, key=f"mode_{lid}")
             mode = ss[f"mode_{lid}"]
             v1, v2 = st.columns(2)
             if mode == "ATM offset":
                 v1.number_input("Steps from ATM", key=f"val_{lid}_{mode}", step=1.0, format="%g",
-                                help="CE +3 is three strikes above spot, PE -3 is three strikes below.")
+                                min_value=-float(MAX_OFFSET), max_value=float(MAX_OFFSET),
+                                help="Number of strikes from ATM: CE +3 is three strikes above spot, PE -3 is three below. "
+                                     "To enter an exact strike such as 26300, use 'Fixed strike'.")
             elif mode == "Fixed strike":
                 step = SYMBOLS[symbol]["step"]
                 if f"val_{lid}_{mode}" not in ss:
@@ -1199,9 +1212,9 @@ with st.sidebar:
     fc1, fc2 = st.columns(2)
     fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
                      help="Open is the price at the bar time. Close is the price at the end of that bar.")
-    estimate = fc2.radio("Uncovered bars", ["Estimate", "Carry"], horizontal=True,
-                         help="The app asks Dhan for up to ATM±25. If Dhan returns nothing for a far strike, Estimate prices "
-                              "the bar with Black-Scholes using the ATM IV. Carry repeats the last known price.") == "Estimate"
+    estimate = fc2.radio("Uncovered bars", ["Real only", "Estimate", "Carry"], horizontal=True,
+                         help="Real only uses Dhan prices exclusively and stops with a message if a bar has none. "
+                              "Estimate fills gaps with Black-Scholes (ATM IV). Carry repeats the last real price.")
 
     st.subheader("3. Legs")
     st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES), key="tpl", on_change=cb_template)
