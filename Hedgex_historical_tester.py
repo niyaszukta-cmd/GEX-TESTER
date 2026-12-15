@@ -840,7 +840,6 @@ def render_hero(R: dict):
     net = sum(-L["sign"] * L["prices"][0] * L["qty"] for L in R["legs"])
     calls = "n/a" if R["calls"] is None else str(R["calls"])
     kpis = [("Best point", money(pnl.max(), True), cls(pnl.max()), "Highest P&L during the hold"),
-            ("Worst point", money(pnl.min(), True), cls(pnl.min()), "Lowest P&L during the hold"),
             ("Net credit" if net >= 0 else "Net debit", money(abs(net)), "", "Premium at entry, all legs"),
             ("Bars", str(len(g)), "", f"{g['ts'].dt.date.nunique()} trading day(s)"),
             ("API calls", calls, "", "Cached bars are free")]
@@ -889,7 +888,7 @@ def make_chart(R: dict, mode: str) -> go.Figure:
         fig.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
         i_hi, i_lo = int(np.argmax(pnl)), int(np.argmin(pnl))
         fig.add_trace(go.Scatter(x=[x.iloc[i_hi], x.iloc[i_lo]], y=[pnl[i_hi], pnl[i_lo]], mode="markers+text",
-                                 text=["High", "Low"], textposition=["top center", "bottom center"],
+                                 text=[f"High {money(pnl[i_hi], True)}", f"Low {money(pnl[i_lo], True)}"], textposition=["top center", "bottom center"],
                                  marker=dict(size=8, color=["#16a37a", "#e5484d"]), showlegend=False, hoverinfo="skip"))
         ey = [pnl[0], pnl[-1]]
     elif mode == "Drawdown":
