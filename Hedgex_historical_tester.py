@@ -558,31 +558,43 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
 
     legs = []
     for i, s in enumerate(specs):
-        flag, expiry = resolve_expiry(sym, s["exp"], s.get("cdate"), cfg["entry_date"])
-        if expiry < cfg["entry_date"]:
-            raise ReplayError(f"Leg {i + 1}: expiry {expiry:%d %b %Y} is before the entry date.")
-        legs.append(dict(i=i, act=s["act"], type=s["type"], opt="CALL" if s["type"] == "CE" else "PUT",
+        tm = s.get("tm")
+        if tm:
+            l_in = datetime.combine(tm["ten_d"], tm["ten_t"])
+            l_out = datetime.combine(tm["tex_d"], tm["tex_t"])
+            if l_out <= l_in:
+                raise ReplayError(f"Leg {i + 1}: its exit must be later than its entry.")
+            if l_in.weekday() >= 5 or l_out.weekday() >= 5:
+                raise ReplayError(f"Leg {i + 1}: its entry and exit dates must be trading days.")
+        else:
+            l_in, l_out = entry_dt, exit_dt
+        flag, expiry = resolve_expiry(sym, s["exp"], s.get("cdate"), l_in.date())
+        if expiry < l_in.date():
+            raise ReplayError(f"Leg {i + 1}: expiry {expiry:%d %b %Y} is before the leg's entry date.")
+        legs.append(dict(i=i, start_dt=l_in, exit_req=l_out, custom_tm=bool(tm), act=s["act"], type=s["type"], opt="CALL" if s["type"] == "CE" else "PUT",
                          mode=s["mode"], val=float(s["val"]), lots=int(s["lots"]), flag=flag, expiry=expiry,
                          pxm=s.get("pxm", "Market"), pxv=float(s.get("pxv") or 0), pxe=s.get("pxe", "Market"),
                          pxx=float(s.get("pxx") or 0),
                          exp_close=datetime.combine(expiry, dtime(15, 30))))
     last_exp = max(L["exp_close"] for L in legs)
-    capped = exit_dt > last_exp
-    exit_eff = min(exit_dt, last_exp)
+    last_out = max(L["exit_req"] for L in legs)
+    capped = last_out > last_exp
+    exit_eff = min(last_out, last_exp)
     calls0 = _net_store()["calls"]
     diag: List[dict] = []
     st.session_state["diag"] = diag
 
     # 1) ATM call bars per leg and day: spot, ATM strike per bar, time grid, IV
-    days = [cfg["entry_date"] + timedelta(days=k) for k in range((exit_eff.date() - cfg["entry_date"]).days + 1)]
+    first_day = min(L["start_dt"] for L in legs).date()
+    days = [first_day + timedelta(days=k) for k in range((exit_eff.date() - first_day).days + 1)]
     days = [d for d in days if d.weekday() < 5]
     skipped = set()
     for L in legs:
-        L["end_dt"] = min(exit_eff, L["exp_close"])
+        L["end_dt"] = min(L["exit_req"], L["exp_close"])
         L["expired"] = L["end_dt"] == L["exp_close"]
         L["frames"] = {}
         for d in days:
-            if d > L["expiry"]:
+            if d > L["expiry"] or d < L["start_dt"].date() or d > L["end_dt"].date():
                 continue
             code_d = code_for_day(L["flag"], d, L["expiry"], sym)
             if code_d is None:
@@ -593,27 +605,28 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             if df.empty:
                 skipped.add(f"{d:%d %b} (no data, holiday?)")
                 continue
-            df = df[(df["ts"] >= entry_dt) & (df["ts"] <= L["end_dt"])].reset_index(drop=True)
+            df = df[(df["ts"] >= L["start_dt"]) & (df["ts"] <= L["end_dt"])].reset_index(drop=True)
             if len(df):
                 L["frames"][d] = (code_d, df)
-        if cfg["entry_date"] not in L["frames"]:
-            raise ReplayError(f"Leg {L['i'] + 1}: no bars on the entry date at or after the entry time. "
+        if L["start_dt"].date() not in L["frames"]:
+            raise ReplayError(f"Leg {L['i'] + 1}: no bars on its entry date at or after its entry time. "
                               "Check the date, the time and the interval.")
     grid = (pd.concat([f[["ts", "spot"]] for L in legs for _, f in L["frames"].values()])
             .sort_values("ts").drop_duplicates("ts").reset_index(drop=True))
     if len(grid) < 2:
         raise ReplayError("Fewer than two bars between entry and exit. Widen the window.")
-    t0 = grid.iloc[0]["ts"]
 
-    # 2) resolve each leg to an absolute strike at the entry bar
+    # 2) resolve each leg to an absolute strike at its own entry bar
     for L in legs:
-        code0, f0 = L["frames"][cfg["entry_date"]]
-        row = f0[f0["ts"] == t0]
-        row = row.iloc[0] if len(row) else f0.iloc[0]
+        sd = L["start_dt"].date()
+        code0, f0 = L["frames"][sd]
+        row = f0.iloc[0]
+        t_leg = row["ts"]
+        L["start_ts"] = t_leg
         atm = int(row["strike"])
-        up = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), "ATM+1", "CALL", interval,
+        up = to_frame(fetch_cached(src, sym, sd.isoformat(), "ATM+1", "CALL", interval,
                                    L["flag"], code0), "CALL")
-        up = up[up["ts"] == row["ts"]]
+        up = up[up["ts"] == t_leg]
         if len(up) and int(up.iloc[0]["strike"]) > atm:
             step = int(up.iloc[0]["strike"]) - atm      # real strike gap reported by Dhan
         L["atm_entry"] = atm
@@ -627,9 +640,9 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             log(f"Leg {L['i'] + 1}: scanning strikes for a premium near {L['val']:g}")
             best = None
             for off in range(-SCAN_OFFSET, SCAN_OFFSET + 1):
-                f = to_frame(fetch_cached(src, sym, cfg["entry_date"].isoformat(), strike_str(off), L["opt"],
+                f = to_frame(fetch_cached(src, sym, sd.isoformat(), strike_str(off), L["opt"],
                                           interval, L["flag"], code0), L["opt"])
-                f = f[f["ts"] == t0]
+                f = f[f["ts"] == t_leg]
                 if len(f):
                     p = float(f.iloc[0][fill])
                     if best is None or abs(p - L["val"]) < abs(best[1] - L["val"]):
@@ -715,8 +728,11 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         pc = np.array(data["close"].reindex(ts_arr), dtype=float) if len(data) else np.full(len(grid), np.nan)
         iv_all = pd.concat([f["ts"].to_frame().assign(iv=f["iv"]) for _, f in L["frames"].values()]) \
             .drop_duplicates("ts").set_index("ts")["iv"].reindex(ts_arr).ffill().bfill().to_numpy(dtype=float, copy=True)
-        valid = (ts_arr <= L["end_dt"]).to_numpy()
-        end_idx = int(valid.sum() - 1)
+        valid = ((ts_arr >= L["start_ts"]) & (ts_arr <= L["end_dt"])).to_numpy()
+        idx_v = np.where(valid)[0]
+        if not len(idx_v):
+            raise ReplayError(f"Leg {L['i'] + 1}: no bars between its entry and exit.")
+        start_idx, end_idx = int(idx_v[0]), int(idx_v[-1])
         miss = np.isnan(p) & valid
         miss_ts = [t for t in ts_arr[miss]]
         est = np.zeros(len(grid), dtype=bool)
@@ -748,12 +764,12 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         if L["pxm"] == "Manual":
             if L["pxv"] <= 0:
                 raise ReplayError(f"Leg {L['i'] + 1}: enter a manual entry price above zero.")
-            p[0], est[0], L["man_entry"] = L["pxv"], False, True
+            p[:start_idx + 1], est[:start_idx + 1], L["man_entry"] = L["pxv"], False, True
         if L["pxe"] == "Manual":
             if L["pxx"] <= 0:
                 raise ReplayError(f"Leg {L['i'] + 1}: enter a manual exit price above zero.")
             p[end_idx:], est[end_idx], L["man_exit"] = L["pxx"], False, True
-        L.update(prices=p, est=est, end_idx=end_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
+        L.update(prices=p, est=est, end_idx=end_idx, start_idx=start_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
                  name=f"{sym} {L['K']} {L['type']} {L['expiry']:%d %b}", frames=None)
 
     pnl = np.zeros(len(grid))
@@ -860,6 +876,8 @@ def render_legs(R: dict):
         pl = L["sign"] * (L["prices"][-1] - L["prices"][0]) * L["qty"]
         w = abs(pl) / mx * 100
         tag = '<span class="hx-mini warn">expired</span>' if L["expired"] else ""
+        tag += (f'<span class="hx-mini">{L["start_ts"]:%d %b %H:%M} to {L["exit_req"]:%d %b %H:%M}</span>'
+                if L.get("custom_tm") else "")
         tag += '<span class="hx-mini warn">manual entry</span>' if L.get("man_entry") else ""
         tag += '<span class="hx-mini warn">manual exit</span>' if L.get("man_exit") else ""
         est = f'<span class="hx-mini">{int(L["est"].sum())} est.</span>' if L["est"].any() else ""
@@ -900,7 +918,8 @@ def make_chart(R: dict, mode: str) -> go.Figure:
     elif mode == "Leg prices":
         pal = ["#5aa2ff", "#f2b84b", "#a78bfa", "#2dd4bf", "#f472b6", "#a3e635", "#fb923c", "#94a3b8"]
         for L in R["legs"]:
-            fig.add_trace(go.Scatter(x=x, y=L["prices"], mode="lines", name=f"{L['act'].lower()} {L['K']} {L['type']}",
+            fig.add_trace(go.Scatter(x=x, y=np.where(np.arange(len(x)) >= L["start_idx"], L["prices"], np.nan), mode="lines",
+                                     name=f"{L['act'].lower()} {L['K']} {L['type']}",
                                      line=dict(color=pal[L["i"] % 8], width=2),
                                      hovertemplate="₹%{y:,.2f}<extra>" + f"{L['K']} {L['type']}" + "</extra>"))
         ey = [R["legs"][0]["prices"][0], R["legs"][0]["prices"][-1]]
@@ -977,9 +996,9 @@ def fills_rows(R: dict):
     g = R["grid"]
     rows = []
     for L in R["legs"]:
-        t0 = g.iloc[0]["ts"]
+        t0 = g.iloc[L["start_idx"]]["ts"]
         t1 = g.iloc[L["end_idx"]]["ts"]
-        rows.append((t0, 0, L, "Entry", L["act"], L["prices"][0], bool(L["est"][0])))
+        rows.append((t0, 0, L, "Entry", L["act"], L["prices"][L["start_idx"]], bool(L["est"][L["start_idx"]])))
         rows.append((t1, 1, L, "Expiry" if L["expired"] else "Exit", "SELL" if L["act"] == "BUY" else "BUY",
                      L["prices"][L["end_idx"]], bool(L["est"][L["end_idx"]])))
     rows.sort(key=lambda r: (r[0], r[1], r[2]["i"]))
@@ -1164,7 +1183,7 @@ def cb_duplicate(lid):
     mode = ss[f"mode_{lid}"]
     new = _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
                    exp=ss[f"exp_{lid}"], after=lid)
-    for k in ("on", "pxm_l", "pxm_h", "pxe_h", "pxv", "pxx"):
+    for k in ("on", "pxm_l", "pxm_h", "pxe_h", "pxv", "pxx", "ct", "ten_d", "ten_t", "tex_d", "tex_t"):
         if f"{k}_{lid}" in ss:
             ss[f"{k}_{new}"] = ss[f"{k}_{lid}"]
 
@@ -1200,7 +1219,9 @@ def collect_specs(active_only: bool = True) -> List[dict]:
                         lots=ss[f"lots_{lid}"],
                         pxm=ss.get(f"pxm_l_{lid}" if live else f"pxm_h_{lid}", "Plan default" if live else "Market"),
                         pxv=float(ss.get(f"pxv_{lid}", 0.0) or 0.0),
-                        pxe=ss.get(f"pxe_h_{lid}", "Market"), pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0)))
+                        pxe=ss.get(f"pxe_h_{lid}", "Market"), pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0),
+                        tm=(dict(ten_d=ss[f"ten_d_{lid}"], ten_t=ss[f"ten_t_{lid}"], tex_d=ss[f"tex_d_{lid}"], tex_t=ss[f"tex_t_{lid}"])
+                            if (not live and ss.get(f"ct_{lid}") and f"ten_d_{lid}" in ss) else None)))
     return out
 
 
@@ -1229,6 +1250,7 @@ def render_leg_editor(symbol: str, entry_date: date):
         with st.container(border=True, key=f"legbox_{lid}"):
             h1, h2, h3 = st.columns([5, 1, 1])
             ss.setdefault(f"on_{lid}", True)
+            ss.setdefault(f"ct_{lid}", False)
             h1.toggle(f"Leg {n}", key=f"on_{lid}", help="Switch a leg off to leave it out of the fetch and the analysis. "
                                                        "Its settings are kept.")
             h2.button("⧉", key=f"dup_{lid}", help="Duplicate this leg", on_click=cb_duplicate, args=(lid,))
@@ -1297,6 +1319,20 @@ def render_leg_editor(symbol: str, entry_date: date):
                 q1.selectbox("Exit price", ["Market", "Manual"], key=f"pxe_h_{lid}")
                 if ss[f"pxe_h_{lid}"] == "Manual":
                     q2.number_input("Exit (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxx_{lid}")
+                st.toggle("Own entry and exit time", key=f"ct_{lid}",
+                          help="Off: this leg enters and exits with the strategy times above. On: set this leg's own entry "
+                               "and exit date and time. Before its entry the leg adds nothing to the P&L, and after its exit "
+                               "the price is frozen.")
+                if ss.get(f"ct_{lid}"):
+                    ss.setdefault(f"ten_d_{lid}", ss.get("g_entry_date", date.today()))
+                    ss.setdefault(f"ten_t_{lid}", ss.get("g_entry_time", dtime(9, 20)))
+                    ss.setdefault(f"tex_d_{lid}", ss.get("g_exit_date", date.today()))
+                    ss.setdefault(f"tex_t_{lid}", ss.get("g_exit_time", dtime(13, 30)))
+                    t1, t2 = st.columns(2)
+                    t1.date_input("Leg entry date", key=f"ten_d_{lid}", max_value=date.today())
+                    t2.time_input("Leg entry time", key=f"ten_t_{lid}", step=60)
+                    t1.date_input("Leg exit date", key=f"tex_d_{lid}", max_value=date.today())
+                    t2.time_input("Leg exit time", key=f"tex_t_{lid}", step=60)
     b1, b2 = st.columns([3, 1])
     b1.button("＋ Add a leg", on_click=cb_add, width="stretch", disabled=len(ss["leg_ids"]) >= 8,
               help="Up to 8 legs")
@@ -2113,10 +2149,10 @@ with st.sidebar:
     if app_mode == "Historical replay":
         st.subheader("2. Entry and exit")
         c1, c2 = st.columns(2)
-        entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today())
-        entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60)
-        exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today())
-        exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60)
+        entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today(), key="g_entry_date")
+        entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60, key="g_entry_time")
+        exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today(), key="g_exit_date")
+        exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60, key="g_exit_time")
         interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
                                 format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
         fc1, fc2 = st.columns(2)
