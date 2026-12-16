@@ -1211,48 +1211,145 @@ GREEK_META = {"delta": ("Delta", "Share-equivalent exposure (units of the underl
 LEG_COLORS = ["#38bdf8", "#f59e0b", "#a78bfa", "#34d399", "#f472b6", "#fb923c", "#94a3b8", "#facc15"]
 
 
+PLOT_CONFIG = {
+    "displaylogo": False, "scrollZoom": True,
+    "modeBarButtonsToAdd": ["drawline", "drawopenpath", "drawclosedpath", "drawrect", "drawcircle", "eraseshape"],
+    "toImageButtonOptions": {"format": "png", "scale": 2},
+}
+
+
+def pchart(fig, **kw):
+    """Plotly chart with drawing tools (line, free draw, shapes, eraser) in the toolbar."""
+    fig.update_layout(newshape=dict(line=dict(color="#f59e0b", width=2)))
+    st.plotly_chart(fig, width="stretch", config=PLOT_CONFIG, **kw)
+
+
+def _kpi(label, value, sub, tone):
+    col = {"pos": "#34d399", "neg": "#f87171", "neu": "#e2e8f0"}[tone]
+    return (f'<div style="flex:1;min-width:190px;background:rgba(148,163,184,.08);border:1px solid rgba(148,163,184,.18);'
+            f'border-radius:12px;padding:12px 14px"><div style="font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;'
+            f'color:#94a3b8">{label}</div><div style="font-size:1.55rem;font-weight:700;color:{col};margin:2px 0">{value}</div>'
+            f'<div style="font-size:.78rem;color:#cbd5e1;line-height:1.35">{sub}</div></div>')
+
+
+def _greek_story(k, v, sym):
+    a = abs(v)
+    if k == "delta":
+        return (f"Gains about {money(a)} for each 1 point rise in {sym}" if v > 0 else
+                f"Loses about {money(a)} for each 1 point rise in {sym}") if a > 0.5 else "Almost direction neutral", ("pos" if v > 0 else "neg")
+    if k == "gamma":
+        return ("Delta grows as price moves: big moves help" if v > 0 else "Delta works against you as price moves: big moves hurt"), ("pos" if v > 0 else "neg")
+    if k == "theta":
+        return (f"Earns about {money(a)} per day from time decay" if v > 0 else f"Pays about {money(a)} per day to time decay"), ("pos" if v > 0 else "neg")
+    return (f"Gains about {money(a)} if IV rises 1 point" if v > 0 else f"Loses about {money(a)} if IV rises 1 point"), ("pos" if v > 0 else "neg")
+
+
 def render_greeks(R: dict):
-    grid, legs, net = R["grid"], R["legs"], R["greeks_net"]
-    ts = grid["ts"]
-    # Net Greeks over the hold
-    from plotly.subplots import make_subplots
-    fig = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.12, horizontal_spacing=0.08,
-                        subplot_titles=[GREEK_META[k][0] for k in GREEK_META])
-    for n, k in enumerate(GREEK_META):
-        r, c = n // 2 + 1, n % 2 + 1
-        fig.add_trace(go.Scatter(x=ts, y=net[k], mode="lines", name="Net", line=dict(color="#e2e8f0", width=2.2),
-                                 showlegend=(n == 0), hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.4f}<extra>Net</extra>"), r, c)
-        if st.session_state.get("greeks_per_leg", False):
-            for j, L in enumerate(legs):
-                fig.add_trace(go.Scatter(x=ts, y=L["g"][k], mode="lines", name=f"Leg {L['i'] + 1} {L['name']}",
-                                         line=dict(color=LEG_COLORS[j % 8], width=1.2, dash="dot"), showlegend=(n == 0),
-                                         hovertemplate="%{y:,.4f}<extra>Leg " + str(L["i"] + 1) + "</extra>"), r, c)
-    fig.update_layout(template="plotly_dark", height=520, margin=dict(l=10, r=10, t=40, b=10), paper_bgcolor="rgba(0,0,0,0)",
-                      plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.08), hovermode="x unified")
-    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")], showgrid=False)
-    fig.update_yaxes(gridcolor="rgba(148,163,184,.15)", zeroline=True, zerolinecolor="rgba(148,163,184,.4)")
-    st.checkbox("Show each leg as a dotted line", key="greeks_per_leg")
-    st.plotly_chart(fig, width="stretch")
-    # Entry versus exit table per leg
-    rows = []
-    for L in legs:
-        for tag, ix in (("Entry", L["start_idx"]), ("Exit", L["end_idx"])):
-            rows.append({"Leg": f"{L['i'] + 1}. {L['act']} {L['name']}", "At": tag, "Time": grid["ts"].iloc[ix].strftime("%d %b %H:%M"),
-                         "IV %": round(float(L["iv_leg"][ix]), 1) if np.isfinite(L["iv_leg"][ix]) else None,
-                         "Delta": round(float(L["g"]["delta"][ix]), 2), "Gamma": round(float(L["g"]["gamma"][ix]), 4),
-                         "Theta/day": round(float(L["g"]["theta"][ix]), 0), "Vega/pt": round(float(L["g"]["vega"][ix]), 0)})
+    grid, legs = R["grid"], R["legs"]
+    if "greeks_net" not in R or any("g" not in L for L in legs):
+        R["greeks_net"] = attach_greeks(legs, grid)      # result came from an older run: compute now
+    net = R["greeks_net"]
+    ts, sym = grid["ts"], R["cfg"]["symbol"]
     first, last = min(L["start_idx"] for L in legs), max(L["end_idx"] for L in legs)
-    for tag, ix in (("Entry", first), ("Exit", last)):
-        rows.append({"Leg": "NET POSITION", "At": tag, "Time": grid["ts"].iloc[ix].strftime("%d %b %H:%M"), "IV %": None,
-                     "Delta": round(float(net["delta"][ix]), 2), "Gamma": round(float(net["gamma"][ix]), 4),
-                     "Theta/day": round(float(net["theta"][ix]), 0), "Vega/pt": round(float(net["vega"][ix]), 0)})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    st.caption("Greeks are Black-Scholes (7% rate) at each leg's own implied vol, solved from the leg's price on every bar, "
-               "multiplied by side and quantity. A leg counts only between its entry and exit. Bars priced by estimate or by a held "
-               "last trade give approximate IV. No extra Dhan calls are used.")
+    fmt = lambda ix: ts.iloc[ix].strftime("%d %b %H:%M")
+
+    st.markdown('<div class="hx-sec">Snapshot</div>', unsafe_allow_html=True)
+    ix = st.select_slider("Look at the position at", options=list(range(first, last + 1)), value=last, format_func=fmt,
+                          key="greeks_ix", label_visibility="collapsed")
+    st.caption(f"Position at {fmt(ix)} with {sym} at {grid['spot'].iloc[ix]:,.0f}. Drag to see how the risk changes through the trade.")
+    cards = []
+    for k, (title, _) in GREEK_META.items():
+        v = float(net[k][ix])
+        story, tone = _greek_story(k, v, sym)
+        val = f"{v:,.3f}" if k == "gamma" else f"{v:,.1f}" if k == "delta" else f"{v:,.0f}"
+        cards.append(_kpi(title, val, story, tone))
+    st.markdown(f'<div style="display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 14px">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+    gk = st.radio("Greek", list(GREEK_META), format_func=lambda k: GREEK_META[k][0], horizontal=True, key="greeks_pick")
+    title, desc = GREEK_META[gk]
+    st.caption(desc)
+
+    # Left: by strike at the snapshot. Right: across spot
+    c1, c2 = st.columns(2)
+    act = [L for L in legs if L["start_idx"] <= ix <= L["end_idx"]]
+    with c1:
+        st.markdown("**Strike by strike**")
+        if not act:
+            st.info("No leg is open at this time.")
+        else:
+            act = sorted(act, key=lambda L: L["K"])
+            xs = [f"{L['K']:.0f} {L['type']}<br>{L['act'].title()}" for L in act]
+            ys = [float(L["g"][gk][ix]) for L in act]
+            f = go.Figure(go.Bar(x=xs, y=ys, marker_color=["#34d399" if y >= 0 else "#f87171" for y in ys],
+                                 text=[f"{y:,.3f}" if gk == "gamma" else f"{y:,.1f}" if gk == "delta" else f"{y:,.0f}" for y in ys],
+                                 textposition="outside", cliponaxis=False))
+            f.update_layout(template="plotly_dark", height=380, margin=dict(l=10, r=10, t=20, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)", showlegend=False)
+            f.update_yaxes(gridcolor="rgba(148,163,184,.15)", zeroline=True, zerolinecolor="rgba(148,163,184,.5)")
+            pchart(f)
+    with c2:
+        st.markdown(f"**{title} if {sym} moves from here**")
+        if act:
+            S0 = float(grid["spot"].iloc[ix])
+            Sg = np.linspace(S0 * 0.94, S0 * 1.06, 81)
+            tot = np.zeros_like(Sg)
+            for L in act:
+                T = max((L["exp_close"] - ts.iloc[ix]).total_seconds() / (365 * 86400), 0.0)
+                iv = L["iv_leg"][ix] / 100.0
+                if not np.isfinite(iv):
+                    iv = 0.15
+                g = greeks_arr(L["type"] == "CE", Sg, L["K"], np.full_like(Sg, T), np.full_like(Sg, iv))
+                tot += g[gk] * L["sign"] * L["qty"]
+            f = go.Figure(go.Scatter(x=Sg, y=tot, mode="lines", line=dict(color="#38bdf8", width=2.5), fill="tozeroy",
+                                     fillcolor="rgba(56,189,248,.12)", hovertemplate="%{x:,.0f}<br>%{y:,.3f}<extra></extra>"))
+            f.add_vline(x=S0, line=dict(color="#e2e8f0", dash="dash"), annotation_text="Now")
+            for L in act:
+                f.add_vline(x=L["K"], line=dict(color="rgba(245,158,11,.6)", width=1, dash="dot"),
+                            annotation_text=f"{L['K']:.0f}", annotation_position="top")
+            f.update_layout(template="plotly_dark", height=380, margin=dict(l=10, r=10, t=20, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)", showlegend=False, xaxis_title=f"{sym} level")
+            f.update_yaxes(gridcolor="rgba(148,163,184,.15)", zeroline=True, zerolinecolor="rgba(148,163,184,.5)")
+            pchart(f)
+
+    st.markdown(f'<div class="hx-sec">{title} through the trade</div>', unsafe_allow_html=True)
+    f = go.Figure()
+    multi = len(legs) > 1
+    f.add_trace(go.Scatter(x=ts, y=net[gk], mode="lines", name="Net position", line=dict(color="#e2e8f0", width=2.6),
+                           fill="tozeroy", fillcolor="rgba(226,232,240,.07)",
+                           hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.3f}<extra>Net</extra>"))
+    if multi:
+        for j, L in enumerate(legs):
+            f.add_trace(go.Scatter(x=ts, y=L["g"][gk], mode="lines", name=f"{L['act'].title()} {L['K']:.0f} {L['type']}",
+                                   line=dict(color=LEG_COLORS[j % 8], width=1.3),
+                                   hovertemplate="%{y:,.3f}<extra>" + f"{L['K']:.0f} {L['type']}" + "</extra>"))
+    f.add_vline(x=ts.iloc[ix], line=dict(color="#f59e0b", dash="dot"))
+    f.update_layout(template="plotly_dark", height=340, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.15), hovermode="x unified")
+    f.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")], showgrid=False)
+    f.update_yaxes(gridcolor="rgba(148,163,184,.15)", zeroline=True, zerolinecolor="rgba(148,163,184,.5)")
+    pchart(f)
+
+    with st.expander("Entry versus exit table"):
+        rows = []
+        for L in legs:
+            for tag, i2 in (("Entry", L["start_idx"]), ("Exit", L["end_idx"])):
+                rows.append({"Leg": f"{L['i'] + 1}. {L['act']} {L['name']}", "At": tag, "Time": fmt(i2),
+                             "IV %": round(float(L["iv_leg"][i2]), 1) if np.isfinite(L["iv_leg"][i2]) else None,
+                             "Delta": round(float(L["g"]["delta"][i2]), 2), "Gamma": round(float(L["g"]["gamma"][i2]), 4),
+                             "Theta/day": round(float(L["g"]["theta"][i2]), 0), "Vega/pt": round(float(L["g"]["vega"][i2]), 0)})
+        for tag, i2 in (("Entry", first), ("Exit", last)):
+            rows.append({"Leg": "NET POSITION", "At": tag, "Time": fmt(i2), "IV %": None,
+                         "Delta": round(float(net["delta"][i2]), 2), "Gamma": round(float(net["gamma"][i2]), 4),
+                         "Theta/day": round(float(net["theta"][i2]), 0), "Vega/pt": round(float(net["vega"][i2]), 0)})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("Black-Scholes Greeks at each leg's own implied vol, solved from its price on every bar, times side and quantity. "
+               "A leg counts only between its entry and exit. Bars priced by estimate or held last trade give approximate IV.")
 
 
 def render_gex(R: dict):
+    if "gex" not in R and R["cfg"].get("gex"):
+        st.info("This result was made before the GEX feature. Click Fetch and replay again to build it.")
+        return
     if not R["cfg"].get("gex"):
         st.info("GEX summary is switched off. Tick 'GEX summary at entry and exit' in the sidebar and run again.")
         return
@@ -1288,7 +1385,7 @@ def render_gex(R: dict):
                             paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.1),
                             xaxis_title="GEX (Rs bn per 1% move)")
             f.update_yaxes(type="category" if False else "linear")
-            st.plotly_chart(f, width="stretch")
+            pchart(f)
             rel = []
             for L in R["legs"]:
                 where = "above" if L["K"] > sm["spot"] else "below" if L["K"] < sm["spot"] else "at"
@@ -1297,10 +1394,6 @@ def render_gex(R: dict):
                     note += f", {'above' if L['K'] > sm['flip'] else 'below'} the flip"
                 rel.append(note)
             st.caption(" | ".join(rel))
-    st.caption(f"GEX = open interest x BS gamma x spot squared x lot size / 1e9 (HedGEX formula; calls positive, puts negative), "
-               f"read from ATM-{GEX_N} to ATM+{GEX_N} strikes of the nearest active leg expiry. Positive net GEX suggests dealers "
-               "dampen moves, negative suggests they amplify them. Only the strikes shown are summed, so totals are a local view, "
-               "not the full chain. Past OI is as Dhan reports it for that bar.")
 
 
 
@@ -2139,7 +2232,7 @@ def render_plan(plan: dict, stt: dict):
     t1, t2 = st.columns(2)
     target = t1.number_input("Target profit (₹, 0 for none)", min_value=0.0, step=1000.0, key="plan_target")
     stop = t2.number_input("Stop loss (₹, 0 for none)", min_value=0.0, step=1000.0, key="plan_stop")
-    st.plotly_chart(plan_figure(plan, stt, scen, target, stop), width="stretch")
+    pchart(plan_figure(plan, stt, scen, target, stop))
     st.caption("Greeks are Black-Scholes values from the live IV of each strike, shown for the whole position "
                f"(theta and vega in rupees). Expiry curve is drawn at {min(L['expiry'] for L in plan['legs']):%d %b}.")
 
@@ -2508,7 +2601,7 @@ render_legs(R)
 st.markdown('<div class="hx-sec">Replay</div>', unsafe_allow_html=True)
 mode = st.radio("Chart", ["Combined P&L", "Leg prices", "Spot", "Drawdown"], horizontal=True,
                 label_visibility="collapsed")
-st.plotly_chart(make_chart(R, mode), width="stretch")
+pchart(make_chart(R, mode))
 
 t1, t2, t3, t4, t5, t6 = st.tabs(["Fills", "Payoff", "Daily", "Bar data", "Greeks", "GEX"])
 with t1:
@@ -2520,7 +2613,7 @@ with t2:
     if fig is None:
         st.info("The payoff diagram needs every leg on the same expiry. Calendar and diagonal spreads are shown in the replay only.")
     else:
-        st.plotly_chart(fig, width="stretch")
+        pchart(fig)
         chips = [f'<span class="hx-chip">Max profit in range <b class="pos">{money(info["max"], True)}</b></span>',
                  f'<span class="hx-chip">Max loss in range <b class="neg">{money(info["min"])}</b></span>']
         chips += [f'<span class="hx-chip">Break-even <b>{b:,.0f}</b></span>' for b in info["be"]]
