@@ -549,10 +549,11 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
     interval, src, fill = cfg["interval"], cfg["source"], cfg["fill"]
     entry_dt = datetime.combine(cfg["entry_date"], cfg["entry_time"])
     exit_dt = datetime.combine(cfg["exit_date"], cfg["exit_time"])
-    if exit_dt <= entry_dt:
-        raise ReplayError("Exit must be later than entry.")
-    if cfg["entry_date"].weekday() >= 5 or cfg["exit_date"].weekday() >= 5:
-        raise ReplayError("Entry and exit dates must be trading days.")
+    if cfg.get("basket", True):
+        if exit_dt <= entry_dt:
+            raise ReplayError("Exit must be later than entry.")
+        if cfg["entry_date"].weekday() >= 5 or cfg["exit_date"].weekday() >= 5:
+            raise ReplayError("Entry and exit dates must be trading days.")
     if not specs:
         raise ReplayError("Switch on at least one leg (use the toggle at the top of each leg).")
 
@@ -1221,7 +1222,7 @@ def collect_specs(active_only: bool = True) -> List[dict]:
                         pxv=float(ss.get(f"pxv_{lid}", 0.0) or 0.0),
                         pxe=ss.get(f"pxe_h_{lid}", "Market"), pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0),
                         tm=(dict(ten_d=ss[f"ten_d_{lid}"], ten_t=ss[f"ten_t_{lid}"], tex_d=ss[f"tex_d_{lid}"], tex_t=ss[f"tex_t_{lid}"])
-                            if (not live and ss.get(f"ct_{lid}") and f"ten_d_{lid}" in ss) else None)))
+                            if (not live and not ss.get("basket_on", True) and f"ten_d_{lid}" in ss) else None)))
     return out
 
 
@@ -1319,11 +1320,7 @@ def render_leg_editor(symbol: str, entry_date: date):
                 q1.selectbox("Exit price", ["Market", "Manual"], key=f"pxe_h_{lid}")
                 if ss[f"pxe_h_{lid}"] == "Manual":
                     q2.number_input("Exit (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxx_{lid}")
-                st.toggle("Own entry and exit time", key=f"ct_{lid}",
-                          help="Off: this leg enters and exits with the strategy times above. On: set this leg's own entry "
-                               "and exit date and time. Before its entry the leg adds nothing to the P&L, and after its exit "
-                               "the price is frozen.")
-                if ss.get(f"ct_{lid}"):
+                if not ss.get("basket_on", True):
                     ss.setdefault(f"ten_d_{lid}", ss.get("g_entry_date", date.today()))
                     ss.setdefault(f"ten_t_{lid}", ss.get("g_entry_time", dtime(9, 20)))
                     ss.setdefault(f"tex_d_{lid}", ss.get("g_exit_date", date.today()))
@@ -2148,11 +2145,17 @@ with st.sidebar:
 
     if app_mode == "Historical replay":
         st.subheader("2. Entry and exit")
+        basket = st.toggle("Basket entry and exit", value=True, key="basket_on",
+                           help="On: every leg enters and exits together at the times below. "
+                                "Off: each leg has its own entry and exit date and time, set inside the leg.")
+        if not basket:
+            st.caption("Leg-wise mode. Set each leg's entry and exit inside the leg. The times below are only the "
+                       "starting values for the legs.")
         c1, c2 = st.columns(2)
-        entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today(), key="g_entry_date")
-        entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60, key="g_entry_time")
-        exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today(), key="g_exit_date")
-        exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60, key="g_exit_time")
+        entry_date = c1.date_input("Entry date", value=date(2026, 11, 30), max_value=date.today(), key="g_entry_date", disabled=not basket)
+        entry_time = c2.time_input("Entry time", value=dtime(9, 20), step=60, key="g_entry_time", disabled=not basket)
+        exit_date = c1.date_input("Exit date", value=date(2026, 12, 1), max_value=date.today(), key="g_exit_date", disabled=not basket)
+        exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60, key="g_exit_time", disabled=not basket)
         interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
                                 format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
         fc1, fc2 = st.columns(2)
@@ -2182,7 +2185,8 @@ if app_mode == "Plan live":
 
 if go_btn:
     cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
-               interval=interval, fill=fill, source=source, estimate=estimate, lot=int(lot))
+               interval=interval, fill=fill, source=source, estimate=estimate, lot=int(lot),
+               basket=bool(st.session_state.get("basket_on", True)))
     status = st.status("Fetching data", expanded=True)
     try:
         R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
