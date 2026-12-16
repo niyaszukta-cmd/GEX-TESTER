@@ -597,6 +597,8 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         for d in days:
             if d > L["expiry"] or d < L["start_dt"].date() or d > L["end_dt"].date():
                 continue
+            if cfg.get("fills_only") and d not in (L["start_dt"].date(), L["end_dt"].date()):
+                continue                      # entry and exit candles only: no need for the days in between
             code_d = code_for_day(L["flag"], d, L["expiry"], sym)
             if code_d is None:
                 skipped.add(f"{d:%d %b} (expiry not found)")
@@ -607,6 +609,9 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
                 skipped.add(f"{d:%d %b} (no data, holiday?)")
                 continue
             df = df[(df["ts"] >= L["start_dt"]) & (df["ts"] <= L["end_dt"])].reset_index(drop=True)
+            if cfg.get("fills_only") and len(df):
+                keep = ([0] if d == L["start_dt"].date() else []) + ([len(df) - 1] if d == L["end_dt"].date() else [])
+                df = df.iloc[sorted(set(keep))].reset_index(drop=True)      # first bar after entry, last bar before exit
             if len(df):
                 L["frames"][d] = (code_d, df)
         if L["start_dt"].date() not in L["frames"]:
@@ -2158,6 +2163,11 @@ with st.sidebar:
         exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60, key="g_exit_time", disabled=not basket)
         interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
                                 format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
+        fetch_mode = st.radio("Data to fetch", ["Every bar", "Entry and exit only"], horizontal=True, key="fetch_mode",
+                              help="Every bar fetches all candles of the hold, so the chart shows the full P&L path. "
+                                   "Entry and exit only uses just the entry candle and the exit candle of each leg and skips "
+                                   "the days in between, so it needs far fewer Dhan calls on multi-day holds. "
+                                   "Dhan returns a whole day per request, so a same-day trade saves less.")
         fc1, fc2 = st.columns(2)
         fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
                          help="Open is the price at the bar time. Close is the price at the end of that bar.")
@@ -2186,7 +2196,8 @@ if app_mode == "Plan live":
 if go_btn:
     cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
                interval=interval, fill=fill, source=source, estimate=estimate, lot=int(lot),
-               basket=bool(st.session_state.get("basket_on", True)))
+               basket=bool(st.session_state.get("basket_on", True)),
+               fills_only=(st.session_state.get("fetch_mode") == "Entry and exit only"))
     status = st.status("Fetching data", expanded=True)
     try:
         R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
@@ -2220,6 +2231,8 @@ if R["est_total"]:
     st.warning(f"{R['est_total']} bar(s) were priced with a Black-Scholes estimate because the held strike was outside "
                "the strike range Dhan returned for those bars. They are shaded amber on the chart and marked * in the fills.")
 
+if R["cfg"].get("fills_only"):
+    st.caption("Entry and exit candles only. The chart, best point and daily table cover just those bars, not the path in between.")
 for L in R["legs"]:
     if L.get("held_n"):
         st.info(f"Leg {L['i'] + 1} ({L['name']}): Dhan had no trade for this strike on {L['held_n']} bar(s), so the last "
