@@ -1224,7 +1224,7 @@ def pchart(fig, **kw):
     st.plotly_chart(fig, width="stretch", config=PLOT_CONFIG, **kw)
 
 
-def _kpi(label, value, sub, tone):
+def _gkpi(label, value, sub, tone):
     col = {"pos": "#34d399", "neg": "#f87171", "neu": "#e2e8f0"}[tone]
     return (f'<div style="flex:1;min-width:190px;background:rgba(148,163,184,.08);border:1px solid rgba(148,163,184,.18);'
             f'border-radius:12px;padding:12px 14px"><div style="font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;'
@@ -1232,7 +1232,7 @@ def _kpi(label, value, sub, tone):
             f'<div style="font-size:.78rem;color:#cbd5e1;line-height:1.35">{sub}</div></div>')
 
 
-def _greek_story(k, v, sym):
+def _greek_story(k, v, sym, lot=1):
     a = abs(v)
     if k == "delta":
         return (f"Gains about {money(a)} for each 1 point rise in {sym}" if v > 0 else
@@ -1248,8 +1248,15 @@ def render_greeks(R: dict):
     grid, legs = R["grid"], R["legs"]
     if "greeks_net" not in R or any("g" not in L for L in legs):
         R["greeks_net"] = attach_greeks(legs, grid)      # result came from an older run: compute now
-    net = R["greeks_net"]
+    lot = int(R["cfg"].get("lot") or SYMBOLS[R["cfg"]["symbol"]]["lot"])
+    basis = st.radio("Show Greeks as", ["Per lot", "Total quantity"], horizontal=True, key="greeks_basis",
+                     help=f"Per lot divides the position by the lot size ({lot}). Net delta of 1.5 then means the position behaves like "
+                          f"1.5 lots of the index future. Total quantity shows the whole position in units.")
+    sc = 1.0 / lot if basis == "Per lot" else 1.0
+    net = {k: v * sc for k, v in R["greeks_net"].items()}
+    legs = [dict(L, g={k: v * sc for k, v in L["g"].items()}) for L in legs]
     ts, sym = grid["ts"], R["cfg"]["symbol"]
+    unit = "per lot" if basis == "Per lot" else "total"
     first, last = min(L["start_idx"] for L in legs), max(L["end_idx"] for L in legs)
     fmt = lambda ix: ts.iloc[ix].strftime("%d %b %H:%M")
 
@@ -1260,14 +1267,14 @@ def render_greeks(R: dict):
     cards = []
     for k, (title, _) in GREEK_META.items():
         v = float(net[k][ix])
-        story, tone = _greek_story(k, v, sym)
-        val = f"{v:,.3f}" if k == "gamma" else f"{v:,.1f}" if k == "delta" else f"{v:,.0f}"
-        cards.append(_kpi(title, val, story, tone))
+        story, tone = _greek_story(k, v * (lot if basis == "Per lot" else 1), sym)
+        val = f"{v:,.4f}" if k == "gamma" else f"{v:,.2f}" if k == "delta" else f"{v:,.0f}"
+        cards.append(_gkpi(title, val, story, tone))
     st.markdown(f'<div style="display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 14px">{"".join(cards)}</div>', unsafe_allow_html=True)
 
     gk = st.radio("Greek", list(GREEK_META), format_func=lambda k: GREEK_META[k][0], horizontal=True, key="greeks_pick")
     title, desc = GREEK_META[gk]
-    st.caption(desc)
+    st.caption(f"{desc}. Shown {unit}" + (f" (1 lot = {lot} units)." if basis == "Per lot" else "."))
 
     # Left: by strike at the snapshot. Right: across spot
     c1, c2 = st.columns(2)
@@ -1281,7 +1288,7 @@ def render_greeks(R: dict):
             xs = [f"{L['K']:.0f} {L['type']}<br>{L['act'].title()}" for L in act]
             ys = [float(L["g"][gk][ix]) for L in act]
             f = go.Figure(go.Bar(x=xs, y=ys, marker_color=["#34d399" if y >= 0 else "#f87171" for y in ys],
-                                 text=[f"{y:,.3f}" if gk == "gamma" else f"{y:,.1f}" if gk == "delta" else f"{y:,.0f}" for y in ys],
+                                 text=[f"{y:,.4f}" if gk == "gamma" else f"{y:,.2f}" if gk == "delta" else f"{y:,.0f}" for y in ys],
                                  textposition="outside", cliponaxis=False))
             f.update_layout(template="plotly_dark", height=380, margin=dict(l=10, r=10, t=20, b=10), paper_bgcolor="rgba(0,0,0,0)",
                             plot_bgcolor="rgba(0,0,0,0)", showlegend=False)
@@ -1299,7 +1306,7 @@ def render_greeks(R: dict):
                 if not np.isfinite(iv):
                     iv = 0.15
                 g = greeks_arr(L["type"] == "CE", Sg, L["K"], np.full_like(Sg, T), np.full_like(Sg, iv))
-                tot += g[gk] * L["sign"] * L["qty"]
+                tot += g[gk] * L["sign"] * L["qty"] * sc
             f = go.Figure(go.Scatter(x=Sg, y=tot, mode="lines", line=dict(color="#38bdf8", width=2.5), fill="tozeroy",
                                      fillcolor="rgba(56,189,248,.12)", hovertemplate="%{x:,.0f}<br>%{y:,.3f}<extra></extra>"))
             f.add_vline(x=S0, line=dict(color="#e2e8f0", dash="dash"), annotation_text="Now")
@@ -1335,7 +1342,7 @@ def render_greeks(R: dict):
             for tag, i2 in (("Entry", L["start_idx"]), ("Exit", L["end_idx"])):
                 rows.append({"Leg": f"{L['i'] + 1}. {L['act']} {L['name']}", "At": tag, "Time": fmt(i2),
                              "IV %": round(float(L["iv_leg"][i2]), 1) if np.isfinite(L["iv_leg"][i2]) else None,
-                             "Delta": round(float(L["g"]["delta"][i2]), 2), "Gamma": round(float(L["g"]["gamma"][i2]), 4),
+                             "Delta": round(float(L["g"]["delta"][i2]), 2), "Gamma": round(float(L["g"]["gamma"][i2]), 5),
                              "Theta/day": round(float(L["g"]["theta"][i2]), 0), "Vega/pt": round(float(L["g"]["vega"][i2]), 0)})
         for tag, i2 in (("Entry", first), ("Exit", last)):
             rows.append({"Leg": "NET POSITION", "At": tag, "Time": fmt(i2), "IV %": None,
