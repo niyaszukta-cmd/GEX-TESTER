@@ -455,7 +455,8 @@ def sim_rolling(symbol: str, day: str, strike: str, opt: str, interval: str,
         out["timestamp"].append(int(IST.localize(t0).timestamp()))
         out["open"].append(o); out["close"].append(c)
         out["high"].append(max(o, c)); out["low"].append(min(o, c))
-        out["volume"].append(1000); out["oi"].append(100000)
+        out["volume"].append(1000)
+        out["oi"].append(int(40000 + 160000 * math.exp(-abs(off) / 5.0) * (1.3 if (opt == "CALL") == (off >= 0) else 0.8)))
         out["iv"].append(round(ivd * 100, 2)); out["strike"].append(K); out["spot"].append(spot)
     return {side: out}
 
@@ -493,7 +494,7 @@ def to_frame(data: dict, opt: str) -> pd.DataFrame:
     side = "ce" if opt == "CALL" else "pe"
     d = (data or {}).get(side) or {}
     ts = d.get("timestamp") or []
-    cols = ["ts", "spot", "strike", "open", "close", "iv"]
+    cols = ["ts", "spot", "strike", "open", "close", "iv", "oi"]
     if not ts:
         return pd.DataFrame(columns=cols)
     n = len(ts)
@@ -504,7 +505,7 @@ def to_frame(data: dict, opt: str) -> pd.DataFrame:
     df = pd.DataFrame({
         "ts": pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST).tz_localize(None),
         "spot": arr("spot"), "strike": arr("strike"), "open": arr("open"),
-        "close": arr("close"), "iv": arr("iv"),
+        "close": arr("close"), "iv": arr("iv"), "oi": arr("oi"),
     })
     return df.dropna(subset=["strike"]).assign(strike=lambda x: x["strike"].astype(int))
 
@@ -770,15 +771,185 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             if L["pxx"] <= 0:
                 raise ReplayError(f"Leg {L['i'] + 1}: enter a manual exit price above zero.")
             p[end_idx:], est[end_idx], L["man_exit"] = L["pxx"], False, True
-        L.update(prices=p, est=est, end_idx=end_idx, start_idx=start_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
+        L.update(iv_atm=iv_all, prices=p, est=est, end_idx=end_idx, start_idx=start_idx, qty=L["lots"] * lot, sign=1 if L["act"] == "BUY" else -1,
                  name=f"{sym} {L['K']} {L['type']} {L['expiry']:%d %b}", frames=None)
 
     pnl = np.zeros(len(grid))
     for L in legs:
         pnl += L["sign"] * (L["prices"] - L["prices"][0]) * L["qty"]
-    return {"cfg": cfg, "grid": grid, "legs": legs, "pnl": pnl, "capped": capped, "skipped": sorted(skipped),
-            "calls": (_net_store()["calls"] - calls0) if src == "live" else None,
-            "est_total": int(np.any([L["est"] for L in legs], axis=0).sum())}
+    R = {"cfg": cfg, "grid": grid, "legs": legs, "pnl": pnl, "capped": capped, "skipped": sorted(skipped),
+         "est_total": int(np.any([L["est"] for L in legs], axis=0).sum())}
+    R["greeks_net"] = attach_greeks(legs, grid)
+    R["gex"], R["gex_err"] = None, None
+    if cfg.get("gex"):
+        try:
+            R["gex"] = compute_gex(cfg, R, lot, log)
+        except Exception as e:                       # the replay itself is still valid
+            R["gex_err"] = str(e)
+    R["calls"] = (_net_store()["calls"] - calls0) if src == "live" else None
+    return R
+
+
+# ============================================================================
+# GREEKS OVER THE HOLD AND GEX SUMMARY
+# ============================================================================
+try:
+    from scipy.special import erf as _erf_arr
+except Exception:                                    # scipy is optional
+    _erf_arr = np.vectorize(math.erf)
+
+GEX_N = 10             # strikes read on each side of ATM for the GEX snapshot
+GEX_SCALE = 1e9        # same scaling as the HedGEX dashboard for index options
+GEX_R = 0.07
+
+
+def _ncdf_a(x):
+    return 0.5 * (1.0 + _erf_arr(np.asarray(x, dtype=float) / math.sqrt(2.0)))
+
+
+def _bs_arr(is_call: bool, S, K, T, sig, r: float = GEX_R):
+    S, T, sig = (np.asarray(a, dtype=float) for a in (S, T, sig))
+    live = (T > 1e-7) & (sig > 0)
+    intr = np.maximum(S - K, 0.0) if is_call else np.maximum(K - S, 0.0)
+    Ts, sg = np.where(live, T, 1.0), np.where(live, sig, 0.2)
+    sq = sg * np.sqrt(Ts)
+    d1 = (np.log(S / K) + (r + sg * sg / 2.0) * Ts) / sq
+    d2 = d1 - sq
+    if is_call:
+        v = S * _ncdf_a(d1) - K * np.exp(-r * Ts) * _ncdf_a(d2)
+    else:
+        v = K * np.exp(-r * Ts) * _ncdf_a(-d2) - S * _ncdf_a(-d1)
+    return np.where(live, v, intr)
+
+
+def implied_vol_arr(is_call: bool, S, K, T, price) -> np.ndarray:
+    """Implied vol per bar by bisection. NaN where the price is below intrinsic or time is up."""
+    S, T, price = (np.asarray(a, dtype=float) for a in (S, T, price))
+    lo, hi = np.full(len(S), 0.01), np.full(len(S), 3.0)
+    for _ in range(45):
+        mid = (lo + hi) / 2.0
+        up = _bs_arr(is_call, S, K, T, mid) > price
+        hi, lo = np.where(up, mid, hi), np.where(up, lo, mid)
+    iv = (lo + hi) / 2.0
+    intr = np.maximum(S - K, 0.0) if is_call else np.maximum(K - S, 0.0)
+    bad = (T <= 1e-7) | (price <= intr + 1e-6) | (iv >= 2.99) | (iv <= 0.0101)
+    iv[bad] = np.nan
+    return iv
+
+
+def greeks_arr(is_call: bool, S, K, T, sig, r: float = GEX_R) -> dict:
+    S, T, sig = (np.asarray(a, dtype=float) for a in (S, T, sig))
+    live = (T > 1e-7) & (sig > 0)
+    Ts, sg = np.where(live, T, 1.0), np.where(live, sig, 0.2)
+    sq = sg * np.sqrt(Ts)
+    d1 = (np.log(S / K) + (r + sg * sg / 2.0) * Ts) / sq
+    d2 = d1 - sq
+    pdf = np.exp(-d1 * d1 / 2.0) / math.sqrt(2.0 * math.pi)
+    if is_call:
+        delta = _ncdf_a(d1)
+        theta = -S * pdf * sg / (2.0 * np.sqrt(Ts)) - r * K * np.exp(-r * Ts) * _ncdf_a(d2)
+        itm = (S > K).astype(float)
+    else:
+        delta = _ncdf_a(d1) - 1.0
+        theta = -S * pdf * sg / (2.0 * np.sqrt(Ts)) + r * K * np.exp(-r * Ts) * _ncdf_a(-d2)
+        itm = -(S < K).astype(float)
+    return dict(delta=np.where(live, delta, itm), gamma=np.where(live, pdf / (S * sq), 0.0),
+                theta=np.where(live, theta / 365.0, 0.0), vega=np.where(live, S * pdf * np.sqrt(Ts) / 100.0, 0.0))
+
+
+def attach_greeks(legs: List[dict], grid: pd.DataFrame) -> dict:
+    """Position Greeks per bar for every leg and for the whole strategy. A leg counts only between its entry and exit."""
+    S = grid["spot"].to_numpy(dtype=float)
+    n = len(grid)
+    idx = np.arange(n)
+    net = {k: np.zeros(n) for k in ("delta", "gamma", "theta", "vega")}
+    for L in legs:
+        is_call = L["type"] == "CE"
+        T = np.maximum((L["exp_close"] - grid["ts"]).dt.total_seconds().to_numpy() / (365 * 86400), 0.0)
+        iv = implied_vol_arr(is_call, S, L["K"], T, L["prices"])
+        iv = pd.Series(iv).ffill().bfill().to_numpy(dtype=float, copy=True)
+        if not np.isfinite(iv).all():                       # no usable price at all: fall back to ATM IV
+            fb = np.array(L.get("iv_atm", np.full(n, 15.0)), dtype=float)
+            fb = np.where(fb > 1, fb / 100.0, fb)
+            iv = np.where(np.isfinite(iv), iv, fb)
+        g = greeks_arr(is_call, S, L["K"], T, iv)
+        on = (idx >= L["start_idx"]) & (idx <= L["end_idx"])
+        mult = L["sign"] * L["qty"] * on
+        L["iv_leg"] = np.where(on, iv * 100.0, np.nan)
+        L["g"] = {k: v * mult for k, v in g.items()}
+        for k in net:
+            net[k] += L["g"][k]
+    return net
+
+
+def gex_snapshot(src: str, sym: str, day: date, t, flag: str, code: int, interval: str, lot: int,
+                 expiry: date, log) -> Optional[pd.DataFrame]:
+    """GEX by strike at bar t, from OI and IV of ATM-N .. ATM+N rolling strikes (HedGEX formula)."""
+    rows = []
+    for o in range(-GEX_N, GEX_N + 1):
+        log(f"GEX snapshot {day:%d %b} {t:%H:%M}: {strike_str(o)}")
+        fc = to_frame(fetch_cached(src, sym, day.isoformat(), strike_str(o), "CALL", interval, flag, code), "CALL")
+        fp = to_frame(fetch_cached(src, sym, day.isoformat(), strike_str(o), "PUT", interval, flag, code), "PUT")
+        c, p = fc[fc["ts"] == t], fp[fp["ts"] == t]
+        if c.empty or p.empty:
+            continue
+        c, p = c.iloc[0], p.iloc[0]
+        if int(c["strike"]) != int(p["strike"]):
+            continue
+        rows.append(dict(strike=int(c["strike"]), spot=float(c["spot"]), call_oi=float(c["oi"] or 0), put_oi=float(p["oi"] or 0),
+                         call_iv=float(c["iv"] or 0), put_iv=float(p["iv"] or 0)))
+    if len(rows) < 3:
+        return None
+    df = pd.DataFrame(rows).sort_values("strike").reset_index(drop=True)
+    S = float(df["spot"].median())
+    T = max(0.0, (datetime.combine(expiry, dtime(15, 30)) - t).total_seconds()) / (365 * 86400)
+    nv = lambda v: v / 100.0 if v > 1 else v
+    cg = np.array([float(greeks_arr(True, [S], k, [T], [max(nv(v), 0.05)])["gamma"][0]) if T > 0 else 0.0
+                   for k, v in zip(df["strike"], df["call_iv"])])
+    pg = np.array([float(greeks_arr(False, [S], k, [T], [max(nv(v), 0.05)])["gamma"][0]) if T > 0 else 0.0
+                   for k, v in zip(df["strike"], df["put_iv"])])
+    df["call_gex"] = df["call_oi"] * cg * S ** 2 * lot / GEX_SCALE
+    df["put_gex"] = -(df["put_oi"] * pg * S ** 2 * lot / GEX_SCALE)
+    df["net_gex"] = df["call_gex"] + df["put_gex"]
+    df.attrs.update(spot=S, ts=t, expiry=expiry, day=day)
+    return df
+
+
+def gex_summary(df: pd.DataFrame) -> dict:
+    S = df.attrs["spot"]
+    d = df.sort_values("strike")
+    flips = []
+    for a, b in zip(d.itertuples(), list(d.itertuples())[1:]):
+        if a.net_gex == 0 or a.net_gex * b.net_gex < 0:
+            w = abs(a.net_gex) / (abs(a.net_gex) + abs(b.net_gex)) if (abs(a.net_gex) + abs(b.net_gex)) else 0.5
+            flips.append(a.strike + (b.strike - a.strike) * w)
+    flip = min(flips, key=lambda x: abs(x - S)) if flips else None
+    net = float(d["net_gex"].sum())
+    return dict(spot=S, net=net, call=float(d["call_gex"].sum()), put=float(d["put_gex"].sum()),
+                regime="Positive gamma (dealers dampen moves)" if net > 0 else "Negative gamma (dealers amplify moves)",
+                flip=flip, call_wall=int(d.loc[d["call_gex"].idxmax(), "strike"]), put_wall=int(d.loc[d["put_gex"].idxmin(), "strike"]),
+                strikes=f"{int(d['strike'].min())} to {int(d['strike'].max())}")
+
+
+def compute_gex(cfg: dict, R: dict, lot: int, log) -> dict:
+    src, sym, interval = cfg["source"], cfg["symbol"], cfg["interval"]
+    grid, legs = R["grid"], R["legs"]
+    out = {}
+    for name, t in (("Entry", grid.iloc[0]["ts"]), ("Exit", grid.iloc[-1]["ts"])):
+        day = t.date()
+        cands = sorted([L for L in legs if L["expiry"] >= day], key=lambda L: L["expiry"])
+        if not cands:
+            continue
+        L = cands[0]
+        code = code_for_day(L["flag"], day, L["expiry"], sym)
+        if code is None:
+            continue
+        df = gex_snapshot(src, sym, day, t, L["flag"], code, interval, lot, L["expiry"], log)
+        if df is not None:
+            out[name] = df
+    if not out:
+        raise RuntimeError("Dhan returned too few strikes with open interest at the entry and exit bars.")
+    return out
 
 
 # ============================================================================
@@ -1031,6 +1202,106 @@ def render_fills(R: dict):
                    f"{L['prices'][L['end_idx']]:,.2f}", f'<span class="{cls(pl)}">{money(pl, True)}</span>'])
     st.markdown("<div style='height:10px'></div>" + html_table(
         ["Leg", "Instrument", "Lots", "Entry", "Exit", "P&L"], lr, ["l", "l", "r", "r", "r", "r"]), unsafe_allow_html=True)
+
+
+GREEK_META = {"delta": ("Delta", "Share-equivalent exposure (units of the underlying)"),
+              "gamma": ("Gamma", "Change in delta for a 1 point move"),
+              "theta": ("Theta per day", "Rupees gained or lost per day from time decay"),
+              "vega": ("Vega per vol point", "Rupees gained or lost per 1 point change in IV")}
+LEG_COLORS = ["#38bdf8", "#f59e0b", "#a78bfa", "#34d399", "#f472b6", "#fb923c", "#94a3b8", "#facc15"]
+
+
+def render_greeks(R: dict):
+    grid, legs, net = R["grid"], R["legs"], R["greeks_net"]
+    ts = grid["ts"]
+    # Net Greeks over the hold
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.12, horizontal_spacing=0.08,
+                        subplot_titles=[GREEK_META[k][0] for k in GREEK_META])
+    for n, k in enumerate(GREEK_META):
+        r, c = n // 2 + 1, n % 2 + 1
+        fig.add_trace(go.Scatter(x=ts, y=net[k], mode="lines", name="Net", line=dict(color="#e2e8f0", width=2.2),
+                                 showlegend=(n == 0), hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.4f}<extra>Net</extra>"), r, c)
+        if st.session_state.get("greeks_per_leg", False):
+            for j, L in enumerate(legs):
+                fig.add_trace(go.Scatter(x=ts, y=L["g"][k], mode="lines", name=f"Leg {L['i'] + 1} {L['name']}",
+                                         line=dict(color=LEG_COLORS[j % 8], width=1.2, dash="dot"), showlegend=(n == 0),
+                                         hovertemplate="%{y:,.4f}<extra>Leg " + str(L["i"] + 1) + "</extra>"), r, c)
+    fig.update_layout(template="plotly_dark", height=520, margin=dict(l=10, r=10, t=40, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                      plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.08), hovermode="x unified")
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")], showgrid=False)
+    fig.update_yaxes(gridcolor="rgba(148,163,184,.15)", zeroline=True, zerolinecolor="rgba(148,163,184,.4)")
+    st.checkbox("Show each leg as a dotted line", key="greeks_per_leg")
+    st.plotly_chart(fig, width="stretch")
+    # Entry versus exit table per leg
+    rows = []
+    for L in legs:
+        for tag, ix in (("Entry", L["start_idx"]), ("Exit", L["end_idx"])):
+            rows.append({"Leg": f"{L['i'] + 1}. {L['act']} {L['name']}", "At": tag, "Time": grid["ts"].iloc[ix].strftime("%d %b %H:%M"),
+                         "IV %": round(float(L["iv_leg"][ix]), 1) if np.isfinite(L["iv_leg"][ix]) else None,
+                         "Delta": round(float(L["g"]["delta"][ix]), 2), "Gamma": round(float(L["g"]["gamma"][ix]), 4),
+                         "Theta/day": round(float(L["g"]["theta"][ix]), 0), "Vega/pt": round(float(L["g"]["vega"][ix]), 0)})
+    first, last = min(L["start_idx"] for L in legs), max(L["end_idx"] for L in legs)
+    for tag, ix in (("Entry", first), ("Exit", last)):
+        rows.append({"Leg": "NET POSITION", "At": tag, "Time": grid["ts"].iloc[ix].strftime("%d %b %H:%M"), "IV %": None,
+                     "Delta": round(float(net["delta"][ix]), 2), "Gamma": round(float(net["gamma"][ix]), 4),
+                     "Theta/day": round(float(net["theta"][ix]), 0), "Vega/pt": round(float(net["vega"][ix]), 0)})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("Greeks are Black-Scholes (7% rate) at each leg's own implied vol, solved from the leg's price on every bar, "
+               "multiplied by side and quantity. A leg counts only between its entry and exit. Bars priced by estimate or by a held "
+               "last trade give approximate IV. No extra Dhan calls are used.")
+
+
+def render_gex(R: dict):
+    if not R["cfg"].get("gex"):
+        st.info("GEX summary is switched off. Tick 'GEX summary at entry and exit' in the sidebar and run again.")
+        return
+    if R.get("gex_err") or not R.get("gex"):
+        st.warning(f"GEX could not be built: {R.get('gex_err') or 'no data'}. The replay results are unaffected.")
+        return
+    G = R["gex"]
+    sums = {k: gex_summary(v) for k, v in G.items()}
+    cols = st.columns(len(G))
+    for col, (k, sm) in zip(cols, sums.items()):
+        with col:
+            df = G[k]
+            st.markdown(f"**{k}** · {df.attrs['ts']:%d %b %H:%M} · spot {sm['spot']:,.0f}")
+            cls = "pos" if sm["net"] > 0 else "neg"
+            st.markdown(f'<div class="hx-chips"><span class="hx-chip">Net GEX <b class="{cls}">{sm["net"]:,.2f}</b></span>'
+                        f'<span class="hx-chip">Call GEX <b>{sm["call"]:,.2f}</b></span><span class="hx-chip">Put GEX <b>{sm["put"]:,.2f}</b></span></div>',
+                        unsafe_allow_html=True)
+            st.markdown(f'<div class="hx-chips"><span class="hx-chip">Regime <b>{sm["regime"]}</b></span>'
+                        f'<span class="hx-chip">Gamma flip <b>{"%.0f" % sm["flip"] if sm["flip"] else "none in range"}</b></span>'
+                        f'<span class="hx-chip">Call wall <b>{sm["call_wall"]}</b></span><span class="hx-chip">Put wall <b>{sm["put_wall"]}</b></span></div>',
+                        unsafe_allow_html=True)
+            f = go.Figure()
+            d = df.sort_values("strike")
+            f.add_trace(go.Bar(y=d["strike"], x=d["call_gex"], orientation="h", name="Call GEX", marker_color="#10b981"))
+            f.add_trace(go.Bar(y=d["strike"], x=d["put_gex"], orientation="h", name="Put GEX", marker_color="#ef4444"))
+            f.add_hline(y=sm["spot"], line=dict(color="#e2e8f0", dash="dash"), annotation_text="Spot")
+            if sm["flip"]:
+                f.add_hline(y=sm["flip"], line=dict(color="#f59e0b", dash="dot"), annotation_text="Flip")
+            for L in R["legs"]:
+                f.add_hline(y=L["K"], line=dict(color="#38bdf8", width=1), annotation_text=f"{L['act'][0]} {L['K']:.0f}{L['type']}",
+                            annotation_position="bottom right")
+            f.update_layout(template="plotly_dark", barmode="relative", height=440, margin=dict(l=10, r=10, t=10, b=10),
+                            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.1),
+                            xaxis_title="GEX (Rs bn per 1% move)")
+            f.update_yaxes(type="category" if False else "linear")
+            st.plotly_chart(f, width="stretch")
+            rel = []
+            for L in R["legs"]:
+                where = "above" if L["K"] > sm["spot"] else "below" if L["K"] < sm["spot"] else "at"
+                note = f"{L['act']} {L['K']:.0f} {L['type']} is {abs(L['K'] - sm['spot']):,.0f} points {where} spot"
+                if sm["flip"]:
+                    note += f", {'above' if L['K'] > sm['flip'] else 'below'} the flip"
+                rel.append(note)
+            st.caption(" | ".join(rel))
+    st.caption(f"GEX = open interest x BS gamma x spot squared x lot size / 1e9 (HedGEX formula; calls positive, puts negative), "
+               f"read from ATM-{GEX_N} to ATM+{GEX_N} strikes of the nearest active leg expiry. Positive net GEX suggests dealers "
+               "dampen moves, negative suggests they amplify them. Only the strikes shown are summed, so totals are a local view, "
+               "not the full chain. Past OI is as Dhan reports it for that bar.")
+
 
 
 def render_daily(R: dict):
@@ -2158,6 +2429,10 @@ with st.sidebar:
         exit_time = c2.time_input("Exit time", value=dtime(13, 30), step=60, key="g_exit_time", disabled=not basket)
         interval = st.selectbox("Bar interval", ["1", "5", "15", "25", "60"], index=1,
                                 format_func=lambda v: f"{v} minute" + ("s" if v != "1" else ""))
+        st.checkbox("GEX summary at entry and exit", value=True, key="gex_on",
+                    help="Reads open interest of ATM-10 to ATM+10 at the entry and exit bars to show net GEX, the gamma flip "
+                         "level and the call and put walls next to your strikes. It adds about 42 Dhan calls per day shown "
+                         "(entry day and exit day), roughly 10 seconds each. Greeks charts need no extra calls.")
         fc1, fc2 = st.columns(2)
         fill = fc1.radio("Fill price", ["open", "close"], horizontal=True, format_func=str.capitalize,
                          help="Open is the price at the bar time. Close is the price at the end of that bar.")
@@ -2186,7 +2461,7 @@ if app_mode == "Plan live":
 if go_btn:
     cfg = dict(symbol=symbol, entry_date=entry_date, entry_time=entry_time, exit_date=exit_date, exit_time=exit_time,
                interval=interval, fill=fill, source=source, estimate=estimate, lot=int(lot),
-               basket=bool(st.session_state.get("basket_on", True)))
+               basket=bool(st.session_state.get("basket_on", True)), gex=bool(st.session_state.get("gex_on", True)))
     status = st.status("Fetching data", expanded=True)
     try:
         R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
@@ -2235,7 +2510,7 @@ mode = st.radio("Chart", ["Combined P&L", "Leg prices", "Spot", "Drawdown"], hor
                 label_visibility="collapsed")
 st.plotly_chart(make_chart(R, mode), width="stretch")
 
-t1, t2, t3, t4 = st.tabs(["Fills", "Payoff", "Daily", "Bar data"])
+t1, t2, t3, t4, t5, t6 = st.tabs(["Fills", "Payoff", "Daily", "Bar data", "Greeks", "GEX"])
 with t1:
     render_fills(R)
     st.download_button("Download fills as CSV", fills_dataframe(R).to_csv(index=False).encode(),
@@ -2257,3 +2532,7 @@ with t4:
     B = bars_dataframe(R)
     st.dataframe(B, hide_index=True, height=380, width="stretch")
     st.download_button("Download bar data as CSV", B.to_csv(index=False).encode(), "strategy_bars.csv", "text/csv")
+with t5:
+    render_greeks(R)
+with t6:
+    render_gex(R)
