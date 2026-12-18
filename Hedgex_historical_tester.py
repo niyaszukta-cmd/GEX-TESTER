@@ -2736,6 +2736,22 @@ def _leg_px(o: dict, act: str, basis: str) -> float:
     return (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
 
 
+def finder_gex(opts: dict, gk: dict, S0: float, lot: int) -> dict:
+    """GEX by strike from the chain's own open interest and IV (HedGEX formula, calls positive, puts negative)."""
+    ks = sorted({k for (k, _) in opts})
+    cg = np.array([opts[(k, "CE")]["oi"] * gk[(k, "CE")]["gamma"] if (k, "CE") in opts else 0.0 for k in ks]) * S0 ** 2 * lot / 1e9
+    pg = -np.array([opts[(k, "PE")]["oi"] * gk[(k, "PE")]["gamma"] if (k, "PE") in opts else 0.0 for k in ks]) * S0 ** 2 * lot / 1e9
+    net = cg + pg
+    flip = None
+    for i in range(len(ks) - 1):
+        if net[i] * net[i + 1] < 0:
+            f = ks[i] + (ks[i + 1] - ks[i]) * abs(net[i]) / (abs(net[i]) + abs(net[i + 1]))
+            if flip is None or abs(f - S0) < abs(flip - S0):
+                flip = float(f)
+    return dict(call_wall=float(ks[int(np.argmax(cg))]) if len(ks) else None, put_wall=float(ks[int(np.argmin(pg))]) if len(ks) else None,
+                flip=flip, net=float(net.sum()), ks=ks, net_by_strike=net)
+
+
 def k_intr(S: float, K: float, typ: str) -> float:
     return max(S - K, 0.0) if typ == "CE" else max(K - S, 0.0)
 
@@ -2830,14 +2846,27 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
         xs = np.linspace(S0 * 0.85, S0 * 1.15, 301)
         intr = {(k, t): (np.maximum(xs - k, 0.0) if t == "CE" else np.maximum(k - xs, 0.0)) for (k, t) in opts}
         T = max(0.0, (_expiry_dt(d) - now).total_seconds()) / (365 * 86400)
+        gk = {}
+        for (k, t), o in opts.items():
+            gg = bs_greeks(t, S0, k, T, o["iv"] if o["iv"] > 0 else 0.15)
+            gk[(k, t)] = gg
+        gex = finder_gex(opts, gk, S0, lot)
         ivs = [opts[(atm, t)]["iv"] for t in ("CE", "PE") if (atm, t) in opts and opts[(atm, t)]["iv"] > 0]
         sig = max(float(np.mean(ivs)) if ivs else 0.15, 0.05)
         Te = max(T, 1.0 / (365 * 24))
         mu = math.log(S0) - sig * sig * Te / 2.0
         w = np.exp(-((np.log(xs) - mu) ** 2) / (2 * sig * sig * Te)) / xs
         w = w / w.sum()
-        lo, hi = S0 * (1 + p["view"][0] / 100.0), S0 * (1 + p["view"][1] / 100.0)
+        if p["unit"] == "Points":
+            lo, hi = S0 + p["view"][0], S0 + p["view"][1]
+        else:
+            lo, hi = S0 * (1 + p["view"][0] / 100.0), S0 * (1 + p["view"][1] / 100.0)
         vm = (xs >= lo) & (xs <= hi)
+        gf = p["gf"]
+        if gf["regime"] == "Positive GEX" and gex["net"] <= 0 or gf["regime"] == "Negative GEX" and gex["net"] >= 0:
+            continue
+        if gf["flip"] == "Spot above flip" and not (gex["flip"] and S0 > gex["flip"]) or gf["flip"] == "Spot below flip" and not (gex["flip"] and S0 < gex["flip"]):
+            continue
         qty = lot * p["lots"]
         for name, legs in cands:
             pay = np.zeros(301)
@@ -2863,6 +2892,26 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
                 midsum += (o["bid"] + o["ask"]) / 2.0 if o["bid"] > 0 and o["ask"] > 0 else o["ltp"]
             if not valid:
                 continue
+            dl = th = vg = gm = 0.0
+            for act, typ, k in legs:
+                gg = gk[(k, typ)]
+                sg = 1 if act == "BUY" else -1
+                dl += sg * gg["delta"]
+                th += sg * gg["theta"] * qty
+                vg += sg * gg["vega"] * qty
+                gm += sg * gg["gamma"]
+            if not (gf["dmin"] <= dl <= gf["dmax"]):
+                continue
+            if (gf["theta"] == "Earns (positive)" and th <= 0) or (gf["theta"] == "Pays (negative)" and th >= 0):
+                continue
+            if (gf["vega"] == "Long vega" and vg <= 0) or (gf["vega"] == "Short vega" and vg >= 0):
+                continue
+            if (gf["gamma"] == "Long gamma" and gm <= 0) or (gf["gamma"] == "Short gamma" and gm >= 0):
+                continue
+            if gf["sold_calls"] and gex["call_wall"] and any(a == "SELL" and t == "CE" and k < gex["call_wall"] for a, t, k in legs):
+                continue
+            if gf["sold_puts"] and gex["put_wall"] and any(a == "SELL" and t == "PE" and k > gex["put_wall"] for a, t, k in legs):
+                continue
             spr = width / midsum * 100.0 if midsum > 0 else 0.0
             if spr > p["max_spread"]:
                 continue
@@ -2876,6 +2925,8 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
             sgn = np.sign(pay)
             be = [float(xs[i] - pay[i] * (xs[i + 1] - xs[i]) / (pay[i + 1] - pay[i])) for i in range(300)
                   if sgn[i] != sgn[i + 1] and pay[i + 1] != pay[i]]
+            if gf["be_inside"] and gex["put_wall"] and gex["call_wall"] and not (be and all(min(gex["put_wall"], gex["call_wall"]) <= b <= max(gex["put_wall"], gex["call_wall"]) for b in be)):
+                continue
             up = sum((1 if a == "BUY" else -1) for a, t, k in legs if t == "CE")
             rr = mp / abs(ml)
             rows.append(dict(Expiry=f"{d:%d %b} ({(d - today).days}d)", Days=(d - today).days, Strategy=name, Outlook=OUTLOOK[name],
@@ -2885,10 +2936,12 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
                                 "Net premium": net * qty, "Net @ LTP": net_ltp * qty, "Net @ Best": net_best * qty, "Spread %": spr,
                                 "Avg payoff in view": float(pay[vm].mean()) if vm.any() else 0.0,
                                 "Win % in view": float((pay[vm] > 0).mean() * 100.0) if vm.any() else 0.0,
+                                "Delta (lots)": dl, "Theta/day": th, "Vega/pt": vg,
+                                "Walls": f"P {gex['put_wall']:,.0f} | C {gex['call_wall']:,.0f}", "GEX": "Positive" if gex["net"] > 0 else "Negative",
                                 "POP %": pop, "Risk": "Undefined" if up < 0 else "Defined"}))
-            legs_store.append(dict(legs=legs, expiry=d, T=T, spot=S0, opts=opts, xs=xs, w=w))
+            legs_store.append(dict(legs=legs, expiry=d, T=T, spot=S0, opts=opts, xs=xs, w=w, gex=gex, view_lo=lo, view_hi=hi))
     if not rows:
-        raise PlanError("No strategy passed the filters. Relax the volume, spread or probability limits.")
+        raise PlanError("No strategy passed the filters. Relax the volume, spread, probability, Greeks or GEX filters.")
     df = pd.DataFrame(rows)
     df["_i"] = np.arange(len(df))
     return dict(df=df, store=legs_store, capped=capped, view=p["view"], spot=float(legs_store[0]["spot"]), fetched=now_ist().strftime("%H:%M:%S"),
@@ -2925,9 +2978,25 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     r1 = st.columns([1.3, 1, 1, 1])
     win = r1[0].date_input("Expiry window", value=(today, today + timedelta(days=14)), min_value=today, key="fnd_win")
     d0, d1 = (win[0], win[1]) if isinstance(win, (tuple, list)) and len(win) == 2 else (today, today + timedelta(days=14))
-    view = r1[1].slider("Expected spot move (%)", -20.0, 20.0, (5.0, 10.0), step=0.5, key="fnd_view",
-                        help="Where you expect the index to be at expiry, as a percent move from now. 'Avg payoff in view' and "
-                             "'Win % in view' are measured inside this band.")
+    unit = r1[1].radio("Expected move in", ["Percent", "Points"], horizontal=True, key="fnd_unit")
+    base = SYMBOLS[symbol]["base"]
+    stp = float(SYMBOLS[symbol]["step"])
+    if unit == "Points":
+        pmax = float(round(base * 0.2 / stp) * stp)
+        view = r1[1].slider("Expected spot move (points)", -pmax, pmax, (float(round(base * 0.05 / stp) * stp), float(round(base * 0.10 / stp) * stp)),
+                            step=stp, key=f"fnd_view_pts_{symbol}",
+                            help="Where you expect the index to be at expiry, as points above or below the current level. "
+                                 "'Avg payoff in view' and 'Win % in view' are measured inside this band.")
+        F0 = ss.get("finder")
+        ref = F0["spot"] if F0 else base
+        r1[1].caption(f"About {view[0] / ref * 100:+.1f}% to {view[1] / ref * 100:+.1f}% from {ref:,.0f}")
+    else:
+        view = r1[1].slider("Expected spot move (%)", -20.0, 20.0, (5.0, 10.0), step=0.5, key="fnd_view",
+                            help="Where you expect the index to be at expiry, as a percent move from now. 'Avg payoff in view' and "
+                                 "'Win % in view' are measured inside this band.")
+        F0 = ss.get("finder")
+        ref = F0["spot"] if F0 else base
+        r1[1].caption(f"About {ref * view[0] / 100:+,.0f} to {ref * view[1] / 100:+,.0f} points from {ref:,.0f}")
     lots = r1[2].number_input("Lots", min_value=1, step=1, value=1, key="fnd_lots")
     max_exp = r1[3].number_input("Max expiries", min_value=1, max_value=6, value=3, step=1, key="fnd_maxexp",
                                  help="Each expiry is one Dhan option chain call, about 3 seconds apart on live data.")
@@ -2943,7 +3012,25 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     min_pop = float(r3[0].number_input("Min probability of profit %", min_value=0.0, max_value=100.0, value=15.0, step=5.0, key="fnd_pop",
                                        help="Lognormal estimate from ATM IV at the expiry. Filters out cheap far strikes that almost never pay."))
     sym = r3[1].checkbox("Symmetric strikes", value=False, key="fnd_sym", help="Strangles and condors with equal distance from ATM on both sides.")
-    sort_by = r3[2].selectbox("Sort by", ["Reward/Risk", "Avg payoff in view", "Win % in view", "POP %", "Max profit"], key="fnd_sort")
+    sort_by = r3[2].selectbox("Sort by", ["Reward/Risk", "Avg payoff in view", "Win % in view", "POP %", "Max profit", "Theta/day", "Delta (lots)"], key="fnd_sort")
+    with st.expander("Greeks and GEX filters"):
+        g1 = st.columns(4)
+        dr = g1[0].slider("Net delta per lot of strategy", -4.0, 4.0, (-4.0, 4.0), step=0.1, key="fnd_dl",
+                          help="Net delta divided by lot size. +1 behaves like one long index lot, -1 like one short lot.")
+        th_f = g1[1].selectbox("Theta", ["Any", "Earns (positive)", "Pays (negative)"], key="fnd_th",
+                               help="Earns means the position gains from time decay each day, which is typical of sold options.")
+        vg_f = g1[2].selectbox("Vega", ["Any", "Long vega", "Short vega"], key="fnd_vg", help="Long vega gains if implied vol rises.")
+        gm_f = g1[3].selectbox("Gamma", ["Any", "Long gamma", "Short gamma"], key="fnd_gm", help="Long gamma gains from large moves.")
+        g2 = st.columns(4)
+        rg_f = g2[0].selectbox("Market GEX regime", ["Any", "Positive GEX", "Negative GEX"], key="fnd_rg",
+                               help="Net GEX of the expiry's chain. Positive tends to pin spot, negative tends to let moves run.")
+        fl_f = g2[1].selectbox("Spot versus gamma flip", ["Any", "Spot above flip", "Spot below flip"], key="fnd_fl")
+        sc_f = g2[2].checkbox("Sold calls at or above the call wall", key="fnd_sc")
+        sp_f = g2[3].checkbox("Sold puts at or below the put wall", key="fnd_sp2")
+        be_f = st.checkbox("Break-evens between the put wall and the call wall", key="fnd_be",
+                           help="Keeps only strategies whose profit zone sits inside the GEX walls.")
+        st.caption("GEX is worked out from the open interest and IV in the same option chain, so these filters cost no extra Dhan calls. "
+                   "Calls count positive and puts negative. The call wall is the strike with the most call GEX and the put wall the strike with the most put GEX.")
     run_btn = r3[3].button("Find strategies", type="primary", width="stretch", key="fnd_go")
     st.caption(f"Pricing uses the '{basis}' setting in the sidebar. Max profit, max loss and break-evens come from the expiry payoff over "
                "spot ±15% for the quantity above. 'Undefined' risk means a net short call exposure, so the loss is not capped.")
@@ -2955,7 +3042,9 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
             with st.spinner("Reading option chains and building strategies"):
                 ss["finder"] = run_finder(source, symbol, lot, dict(d0=d0, d1=d1, view=view, lots=int(lots), max_exp=int(max_exp), types=types,
                                                                      maxw=maxw, nstrikes=nstr, min_oi=min_oi, min_vol=min_vol, max_spread=max_sp,
-                                                                     min_pop=min_pop, sym=sym, basis=basis, nonce=ss.get("chain_nonce", 0)))
+                                                                     min_pop=min_pop, sym=sym, basis=basis, nonce=ss.get("chain_nonce", 0), unit=unit,
+                                                                     gf=dict(dmin=dr[0], dmax=dr[1], theta=th_f, vega=vg_f, gamma=gm_f, regime=rg_f, flip=fl_f,
+                                                                             sold_calls=sc_f, sold_puts=sp_f, be_inside=be_f)))
         except PlanError as e:
             ss["finder"] = None
             st.warning(str(e))
@@ -2968,12 +3057,26 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     if not F:
         st.info("Set your view and filters, then press 'Find strategies'.")
         return
-    df = F["df"].sort_values(sort_by, ascending=False).head(400).reset_index(drop=True)
-    st.markdown(f'<div class="hx-sec">{len(F["df"]):,} strategies found, showing the top {len(df)} by {sort_by}</div>', unsafe_allow_html=True)
+    m1, m2 = st.columns([2, 1])
+    pick = m1.radio("Show", ["Top N overall", "Top N for each market view", "Top N for each strategy type"], horizontal=True, key="fnd_show",
+                    help="Market view groups strategies by outlook: Bullish, Bearish, Range-bound and Big move.")
+    topn = int(m2.number_input("N", min_value=1, max_value=400, value=100, step=5, key="fnd_n"))
+    srt = F["df"].sort_values(sort_by, ascending=False)
+    if pick == "Top N overall":
+        df = srt.head(topn)
+        title = f"top {len(df)} by {sort_by}"
+    else:
+        gcol = "Outlook" if pick.endswith("market view") else "Strategy"
+        order = ["Bullish", "Bearish", "Range-bound", "Big move"] if gcol == "Outlook" else list(FINDER_TYPES)
+        df = srt.groupby(gcol, sort=False).head(topn)
+        df = df.assign(_g=df[gcol].map({k: i for i, k in enumerate(order)})).sort_values(["_g"], kind="stable").drop(columns=["_g"])
+        title = f"best {topn} for each {'market view' if gcol == 'Outlook' else 'strategy type'}, ranked by {sort_by}"
+    df = df.reset_index(drop=True)
+    st.markdown(f'<div class="hx-sec">{len(F["df"]):,} strategies found, showing {len(df)}: {title}</div>', unsafe_allow_html=True)
     if F["capped"]:
         st.warning(f"The search was capped at {FINDER_MAX:,} candidates per expiry. Narrow the strike range or spread width for a full search.")
     cols = ["Expiry", "Strategy", "Outlook", "Legs", "Net @ LTP", "Net @ Best", "Net premium", "Max profit", "Max loss", "Reward/Risk", "POP %", "Win % in view",
-            "Avg payoff in view", "Break-even", "Spread %", "Risk"]
+            "Avg payoff in view", "Delta (lots)", "Theta/day", "Vega/pt", "Walls", "GEX", "Break-even", "Spread %", "Risk"]
     show = df[cols]
     tint = {"Bullish": "rgba(22,163,122,.22)", "Bearish": "rgba(229,72,77,.22)", "Range-bound": "rgba(90,162,255,.22)", "Big move": "rgba(245,158,11,.22)"}
     sty = (show.style
@@ -3000,6 +3103,10 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
                                      "Win % in view": cc.ProgressColumn("Win in view", min_value=0, max_value=100, format="%.0f%%", width="small",
                                                                         help="Share of your expected-move band where the payoff is positive."),
                                      "Avg payoff in view": cc.NumberColumn("Avg in view", format="%,.0f", width="small"),
+                                     "Delta (lots)": cc.NumberColumn("Delta", format="%.2f", width="small", help="Net delta in lots of the index."),
+                                     "Theta/day": cc.NumberColumn(format="%,.0f", width="small"), "Vega/pt": cc.NumberColumn(format="%,.0f", width="small"),
+                                     "Walls": cc.TextColumn("GEX walls", width="medium", help="P is the put wall, C is the call wall for that expiry."),
+                                     "GEX": cc.TextColumn("Net GEX", width="small"),
                                      "Break-even": cc.TextColumn(width="small"), "Spread %": cc.NumberColumn("Spread %", format="%.1f", width="small"),
                                      "Risk": cc.TextColumn(width="small")})
     sel = ev.selection.rows if ev and ev.selection else []
@@ -3019,8 +3126,12 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
         sg = 1 if act == "BUY" else -1
         pay += sg * ((np.maximum(xs - k, 0.0) if typ == "CE" else np.maximum(k - xs, 0.0)) - px) * qty
     f = go.Figure()
-    f.add_vrect(x0=S0 * (1 + F["view"][0] / 100), x1=S0 * (1 + F["view"][1] / 100), fillcolor="rgba(90,162,255,0.12)", line_width=0,
+    f.add_vrect(x0=item["view_lo"], x1=item["view_hi"], fillcolor="rgba(90,162,255,0.12)", line_width=0,
                 annotation_text="Your view", annotation_position="top left")
+    gx = item["gex"]
+    for v, nm, colr in ((gx["call_wall"], "Call wall", "#10b981"), (gx["put_wall"], "Put wall", "#ef4444"), (gx["flip"], "Flip", "#f59e0b")):
+        if v:
+            f.add_vline(x=v, line=dict(color=colr, width=1.6, dash="dash"), annotation_text=nm, annotation_position="bottom")
     f.add_trace(go.Scatter(x=xs, y=np.where(pay >= 0, pay, 0), mode="none", fill="tozeroy", fillcolor="rgba(22,163,122,0.2)", hoverinfo="skip", showlegend=False))
     f.add_trace(go.Scatter(x=xs, y=np.where(pay < 0, pay, 0), mode="none", fill="tozeroy", fillcolor="rgba(229,72,77,0.2)", hoverinfo="skip", showlegend=False))
     f.add_trace(go.Scatter(x=xs, y=pay, mode="lines", line=dict(color="#5aa2ff", width=2.4), showlegend=False,
