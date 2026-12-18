@@ -575,7 +575,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
             raise ReplayError(f"Leg {i + 1}: expiry {expiry:%d %b %Y} is before the leg's entry date.")
         legs.append(dict(i=i, start_dt=l_in, exit_req=l_out, custom_tm=bool(tm), act=s["act"], type=s["type"], opt="CALL" if s["type"] == "CE" else "PUT",
                          mode=s["mode"], val=float(s["val"]), lots=int(s["lots"]), flag=flag, expiry=expiry,
-                         pxm=s.get("pxm", "Market"), pxv=float(s.get("pxv") or 0), pxe=s.get("pxe", "Market"),
+                         lid=s.get("lid"), pxm=s.get("pxm", "Market"), pxv=float(s.get("pxv") or 0), pxe=s.get("pxe", "Market"),
                          pxx=float(s.get("pxx") or 0),
                          exp_close=datetime.combine(expiry, dtime(15, 30))))
     last_exp = max(L["exp_close"] for L in legs)
@@ -763,6 +763,7 @@ def run_replay(cfg: dict, specs: List[dict], log) -> dict:
         L["held_n"] = int(held.sum())
         L["held_ts"] = [f"{t:%d %b %H:%M}" for t in ts_arr[held]][:6]
         L["man_entry"] = L["man_exit"] = False
+        L["auto_in"], L["auto_out"] = float(p[start_idx]), float(p[end_idx])
         if L["pxm"] == "Manual":
             if L["pxv"] <= 0:
                 raise ReplayError(f"Leg {L['i'] + 1}: enter a manual entry price above zero.")
@@ -1224,6 +1225,214 @@ def pchart(fig, **kw):
     st.plotly_chart(fig, width="stretch", config=PLOT_CONFIG, **kw)
 
 
+# ============================================================================
+# PAYOFF THROUGH TIME AND EXPIRY-DAY GAMMA
+# ============================================================================
+def pnl_at(R: dict, ix: int, S: np.ndarray) -> np.ndarray:
+    """Strategy P&L over a spot ladder S at bar ix, using each leg's own IV and time left at that bar."""
+    ts = R["grid"]["ts"]
+    tot = np.zeros_like(S, dtype=float)
+    for L in R["legs"]:
+        e0 = float(L["prices"][0])
+        if ix < L["start_idx"]:
+            continue
+        if ix > L["end_idx"]:
+            tot += L["sign"] * (float(L["prices"][L["end_idx"]]) - e0) * L["qty"]
+            continue
+        T = max((L["exp_close"] - ts.iloc[ix]).total_seconds() / (365 * 86400), 0.0)
+        iv = L["iv_leg"][ix] / 100.0
+        iv = iv if np.isfinite(iv) else 0.15
+        v = _bs_arr(L["type"] == "CE", S, L["K"], np.full_like(S, T), np.full_like(S, iv))
+        tot += L["sign"] * (v - e0) * L["qty"]
+    return tot
+
+
+def render_hist_payoff(R: dict):
+    grid, legs = R["grid"], R["legs"]
+    ts = grid["ts"]
+    first, last = min(L["start_idx"] for L in legs), max(L["end_idx"] for L in legs)
+    if "greeks_net" not in R or any("iv_leg" not in L for L in legs):
+        R["greeks_net"] = attach_greeks(legs, grid)
+    st.markdown('<div class="hx-sec">Payoff through the trade</div>', unsafe_allow_html=True)
+    fmt = lambda i: ts.iloc[i].strftime("%d %b %H:%M")
+    ix = st.select_slider("Payoff at", options=list(range(first, last + 1)), value=last, format_func=fmt, key="pay_ix",
+                          label_visibility="collapsed")
+    s0 = float(grid["spot"].iloc[first])
+    S = np.linspace(s0 * 0.93, s0 * 1.07, 281)
+    f = go.Figure()
+    f.add_trace(go.Scatter(x=S, y=pnl_at(R, first, S), mode="lines", name=f"At entry ({fmt(first)})",
+                           line=dict(color="#94a3b8", width=1.6, dash="dot")))
+    cur = pnl_at(R, ix, S)
+    f.add_trace(go.Scatter(x=S, y=np.where(cur >= 0, cur, 0), mode="none", fill="tozeroy", fillcolor="rgba(22,163,122,0.16)",
+                           hoverinfo="skip", showlegend=False))
+    f.add_trace(go.Scatter(x=S, y=np.where(cur < 0, cur, 0), mode="none", fill="tozeroy", fillcolor="rgba(229,72,77,0.16)",
+                           hoverinfo="skip", showlegend=False))
+    f.add_trace(go.Scatter(x=S, y=cur, mode="lines", name=f"At {fmt(ix)}", line=dict(color="#5aa2ff", width=2.6),
+                           hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra></extra>"))
+    if len({L["expiry"] for L in legs}) == 1:
+        xp = np.zeros_like(S)
+        for L in legs:
+            intr = np.maximum(S - L["K"], 0) if L["type"] == "CE" else np.maximum(L["K"] - S, 0)
+            xp += L["sign"] * (intr - L["prices"][0]) * L["qty"]
+        f.add_trace(go.Scatter(x=S, y=xp, mode="lines", name="At expiry", line=dict(color="#f59e0b", width=1.8, dash="dash")))
+    path = np.arange(first, ix + 1)
+    f.add_trace(go.Scatter(x=grid["spot"].iloc[path], y=R["pnl"][path], mode="lines+markers", name="Actual path",
+                           line=dict(color="#e2e8f0", width=1.2), marker=dict(size=4, color=path, colorscale="Viridis"),
+                           hovertemplate="%{x:,.0f}<br>₹%{y:,.0f}<extra>Actual</extra>"))
+    f.add_trace(go.Scatter(x=[float(grid["spot"].iloc[ix])], y=[float(R["pnl"][ix])], mode="markers", name="Now",
+                           marker=dict(size=11, color="#f2b84b", line=dict(color="#111", width=2))))
+    f.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
+    for L in legs:
+        f.add_vline(x=L["K"], line=dict(color="rgba(245,158,11,.45)", width=1, dash="dot"))
+    f.update_layout(height=430, margin=dict(l=8, r=8, t=10, b=8), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.14), xaxis_title="Spot", hovermode="closest")
+    f.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False, tickprefix="₹")
+    f.update_xaxes(showgrid=False)
+    pchart(f)
+    st.caption("Grey dotted: payoff if spot moved right after entry. Blue: payoff at the chosen time, using each leg's own implied vol "
+               "and time left. Amber dashed: at expiry (single expiry only). The white path with dots is what spot and P&L actually did, "
+               "and the gold dot is the chosen time. Dotted verticals are your strikes.")
+
+
+def expiry_day_series(cfg: dict, L: dict, day: date, lot: int) -> pd.DataFrame:
+    src, sym, interval = cfg["source"], cfg["symbol"], cfg["interval"]
+    code = code_for_day(L["flag"], day, L["expiry"], sym)
+    if code is None:
+        raise RuntimeError("Could not work out the expiry code for this day.")
+    offs = list(range(-GEX_N, GEX_N + 1))
+    data = {}
+    for o in offs:
+        fc = to_frame(fetch_cached(src, sym, day.isoformat(), strike_str(o), "CALL", interval, L["flag"], code), "CALL")
+        fp = to_frame(fetch_cached(src, sym, day.isoformat(), strike_str(o), "PUT", interval, L["flag"], code), "PUT")
+        data[o] = (fc[~fc["ts"].duplicated()].set_index("ts"), fp[~fp["ts"].duplicated()].set_index("ts"))
+    idx = data[0][0].index.intersection(data[0][1].index)
+    idx = idx[[t.date() == day for t in idx]].sort_values()
+    if len(idx) < 5:
+        raise RuntimeError("Dhan returned too few bars for that day.")
+    n, m = len(idx), len(offs)
+    S = data[0][0].reindex(idx)["spot"].to_numpy(dtype=float, copy=True)
+    T = np.maximum(np.array([(datetime.combine(L["expiry"], dtime(15, 30)) - t).total_seconds() for t in idx]) / (365 * 86400), 0.0)
+    nv = lambda a: np.where(np.isfinite(a), np.where(a > 1, a / 100.0, a), 0.15)
+    K, CG, PG = np.zeros((m, n)), np.zeros((m, n)), np.zeros((m, n))
+    gamma0 = np.zeros(n)
+    for j, o in enumerate(offs):
+        c, p = data[o][0].reindex(idx), data[o][1].reindex(idx)
+        k = c["strike"].to_numpy(dtype=float, copy=True)
+        k = np.where(np.isfinite(k), k, np.nanmedian(k) if np.isfinite(k).any() else S)
+        K[j] = k
+        gc = greeks_arr(True, S, k, T, np.maximum(nv(c["iv"].to_numpy(dtype=float, copy=True)), 0.05))["gamma"]
+        gp = greeks_arr(False, S, k, T, np.maximum(nv(p["iv"].to_numpy(dtype=float, copy=True)), 0.05))["gamma"]
+        CG[j] = np.nan_to_num(c["oi"].to_numpy(dtype=float, copy=True)) * gc * S ** 2 * lot / GEX_SCALE
+        PG[j] = -np.nan_to_num(p["oi"].to_numpy(dtype=float, copy=True)) * gp * S ** 2 * lot / GEX_SCALE
+        if o == 0:
+            gamma0 = gc
+    c0, p0 = data[0][0].reindex(idx)["close"].to_numpy(dtype=float, copy=True), data[0][1].reindex(idx)["close"].to_numpy(dtype=float, copy=True)
+    straddle = pd.Series(c0 + p0).ffill().bfill().to_numpy(dtype=float, copy=True)
+    net = CG.sum(0) + PG.sum(0)
+    flip, cw, pw = np.full(n, np.nan), np.zeros(n), np.zeros(n)
+    for t in range(n):
+        order = np.argsort(K[:, t])
+        ks, nt = K[order, t], (CG[:, t] + PG[:, t])[order]
+        best = None
+        for a in range(m - 1):
+            if nt[a] * nt[a + 1] < 0:
+                fl = ks[a] + (ks[a + 1] - ks[a]) * abs(nt[a]) / (abs(nt[a]) + abs(nt[a + 1]))
+                if best is None or abs(fl - S[t]) < abs(best - S[t]):
+                    best = fl
+        flip[t] = best if best is not None else np.nan
+        cw[t], pw[t] = K[int(np.argmax(CG[:, t])), t], K[int(np.argmin(PG[:, t])), t]
+    pin = float(K[int(np.argmax(CG[:, 0] - PG[:, 0])), 0])
+    dev = np.abs(S - pin) / pin * 100
+    left_h = T * 365 * 24
+    state = []
+    for i in range(n):
+        rise = i >= 3 and straddle[i] > straddle[i - 3] * 1.04
+        fall = i >= 3 and straddle[i] < straddle[i - 3] * 0.97
+        if rise and dev[i] > 0.3:
+            state.append("Breakout")
+        elif rise:
+            state.append("Trigger")
+        elif dev[i] > 0.3 and fall:
+            state.append("Late")
+        elif dev[i] < 0.15 and left_h[i] < 3.5:
+            state.append("Coiled")
+        else:
+            state.append("Calm")
+    return pd.DataFrame(dict(ts=idx, spot=S, pin=pin, dev_pct=dev, straddle=straddle, atm_gamma=gamma0, net_gex=net, flip=flip,
+                             call_wall=cw, put_wall=pw, hours_left=left_h, state=state))
+
+
+STATE_COL = {"Coiled": "rgba(90,162,255,0.16)", "Trigger": "rgba(245,158,11,0.20)", "Breakout": "rgba(229,72,77,0.22)",
+             "Late": "rgba(148,163,184,0.14)"}
+
+
+def render_expiry_gamma(R: dict):
+    grid, legs, cfg = R["grid"], R["legs"], R["cfg"]
+    lot = int(cfg.get("lot") or SYMBOLS[cfg["symbol"]]["lot"])
+    days = sorted({t.date() for t in grid["ts"]})
+    exp_days = [d for d in days if any(L["expiry"] == d for L in legs)]
+    default = exp_days[0] if exp_days else days[-1]
+    c1, c2 = st.columns([1, 2])
+    day = c1.selectbox("Day to analyse", days, index=days.index(default), format_func=lambda d: f"{d:%a %d %b %Y}" +
+                       ("  (expiry)" if d in exp_days else ""), key="eg_day")
+    cands = sorted([L for L in legs if L["expiry"] >= day], key=lambda L: L["expiry"])
+    if not cands:
+        st.info("No leg expires on or after this day.")
+        return
+    store = R.setdefault("exp_series", {})
+    c2.caption("Reads ATM-10 to ATM+10 for the whole day (about 42 Dhan calls, cached). The straddle, ATM gamma, net GEX, flip and walls "
+               "are computed bar by bar.")
+    if c1.button("Load expiry-day analysis", key="eg_go") and day not in store:
+        try:
+            with st.spinner("Reading the option chain for the day"):
+                store[day] = expiry_day_series(cfg, cands[0], day, lot)
+        except Exception as e:
+            st.error(f"Could not build the expiry-day view: {e}")
+            return
+    if day not in store:
+        st.info("Press 'Load expiry-day analysis' to build the straddle, gamma and GEX view for this day.")
+        return
+    D = store[day]
+    from plotly.subplots import make_subplots
+    f = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.34, 0.22, 0.22, 0.22],
+                      subplot_titles=["Spot with pin, flip and walls", "ATM straddle price", "ATM gamma", "Net GEX (Rs bn per 1%)"])
+    f.add_trace(go.Scatter(x=D["ts"], y=D["spot"], name="Spot", line=dict(color="#257de0", width=2)), 1, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["pin"], name="Pin strike", line=dict(color="#94a3b8", width=1.4, dash="dash")), 1, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["flip"], name="Gamma flip", line=dict(color="#f59e0b", width=1.4, dash="dot")), 1, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["call_wall"], name="Call wall", line=dict(color="#10b981", width=1, dash="dot")), 1, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["put_wall"], name="Put wall", line=dict(color="#ef4444", width=1, dash="dot")), 1, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["straddle"], name="Straddle", line=dict(color="#f47230", width=2), showlegend=False), 2, 1)
+    f.add_trace(go.Scatter(x=D["ts"], y=D["atm_gamma"], name="ATM gamma", line=dict(color="#00b894", width=2), showlegend=False), 3, 1)
+    f.add_trace(go.Bar(x=D["ts"], y=D["net_gex"], marker_color=["#10b981" if v >= 0 else "#ef4444" for v in D["net_gex"]],
+                       showlegend=False), 4, 1)
+    run_start = 0
+    for i in range(1, len(D) + 1):
+        if i == len(D) or D["state"].iloc[i] != D["state"].iloc[run_start]:
+            stt = D["state"].iloc[run_start]
+            if stt in STATE_COL:
+                f.add_vrect(x0=D["ts"].iloc[run_start], x1=D["ts"].iloc[min(i, len(D) - 1)], fillcolor=STATE_COL[stt],
+                            line_width=0, layer="below", row="all", col=1)
+            run_start = i
+    f.update_layout(template="plotly_dark", height=720, margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=-0.05), hovermode="x unified")
+    f.update_xaxes(showgrid=False)
+    f.update_yaxes(gridcolor="rgba(148,163,184,.15)")
+    pchart(f)
+    cnt = D["state"].value_counts()
+    chips = "".join(f'<span class="hx-chip">{k} <b>{int(cnt.get(k, 0))}</b> bars</span>' for k in ("Coiled", "Trigger", "Breakout", "Late", "Calm"))
+    st.markdown(f'<div class="hx-chips">{chips}</div>', unsafe_allow_html=True)
+    show = D.assign(time=D["ts"].dt.strftime("%H:%M"))[["time", "state", "spot", "dev_pct", "straddle", "atm_gamma", "net_gex", "flip", "call_wall", "put_wall"]]
+    with st.expander("Bar-by-bar signals"):
+        st.dataframe(show.round(3), hide_index=True, width="stretch", height=320)
+        st.download_button("Download signals as CSV", show.to_csv(index=False).encode(), "expiry_gamma_signals.csv", "text/csv")
+    with st.expander("How the states are decided"):
+        st.markdown("- **Coiled**: spot within 0.15% of the pin strike (the strike with the largest gamma exposure at the open) and under 3.5 hours left.\n"
+                    "- **Trigger**: ATM straddle up more than 4% over the last 3 bars while spot is still within 0.3% of the pin.\n"
+                    "- **Breakout**: straddle rising as above and spot more than 0.3% away from the pin.\n"
+                    "- **Late**: spot more than 0.3% from the pin but the straddle down more than 3% over 3 bars.\n"
+                    "- Net GEX below zero means dealer hedging tends to amplify moves. These thresholds are starting points to test, not forecasts.")
+
+
 def _gkpi(label, value, sub, tone):
     col = {"pos": "#34d399", "neg": "#f87171", "neu": "#e2e8f0"}[tone]
     return (f'<div style="flex:1;min-width:190px;background:rgba(148,163,184,.08);border:1px solid rgba(148,163,184,.18);'
@@ -1555,7 +1764,7 @@ def cb_duplicate(lid):
     mode = ss[f"mode_{lid}"]
     new = _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
                    exp=ss[f"exp_{lid}"], after=lid)
-    for k in ("on", "pxm_l", "pxm_h", "pxe_h", "pxv", "pxx", "ct", "ten_d", "ten_t", "tex_d", "tex_t"):
+    for k in ("on", "pxm_l", "pxa", "pxax", "pxv", "pxx", "ct", "ten_d", "ten_t", "tex_d", "tex_t"):
         if f"{k}_{lid}" in ss:
             ss[f"{k}_{new}"] = ss[f"{k}_{lid}"]
 
@@ -1589,12 +1798,29 @@ def collect_specs(active_only: bool = True) -> List[dict]:
         out.append(dict(on=bool(ss.get(f"on_{lid}", True)), act=ss[f"act_{lid}"], type=ss[f"typ_{lid}"], exp=ss[f"exp_{lid}"],
                         cdate=ss.get(f"cdate_{lid}"), mode=mode, val=ss.get(f"val_{lid}_{mode}", 0.0),
                         lots=ss[f"lots_{lid}"],
-                        pxm=ss.get(f"pxm_l_{lid}" if live else f"pxm_h_{lid}", "Plan default" if live else "Market"),
+                        lid=lid,
+                        pxm=ss.get(f"pxm_l_{lid}", "Plan default") if live else ("Market" if ss.get(f"pxa_{lid}", True) else "Manual"),
                         pxv=float(ss.get(f"pxv_{lid}", 0.0) or 0.0),
-                        pxe=ss.get(f"pxe_h_{lid}", "Market"), pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0),
+                        pxe="Market" if ss.get(f"pxax_{lid}", True) else "Manual", pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0),
                         tm=(dict(ten_d=ss[f"ten_d_{lid}"], ten_t=ss[f"ten_t_{lid}"], tex_d=ss[f"tex_d_{lid}"], tex_t=ss[f"tex_t_{lid}"])
                             if (not live and not ss.get("basket_on", True) and f"ten_d_{lid}" in ss) else None)))
     return out
+
+
+def _price_box(label: str, auto_key: str, val_key: str, auto_val):
+    """Price box that shows the Dhan price automatically and becomes editable when Auto is unticked."""
+    ss = st.session_state
+    c1, c2 = st.columns([1, 2.2])
+    c1.checkbox("Auto", key=auto_key, help="Tick to use the Dhan bar price. Untick to type your own fill price.")
+    if ss[auto_key]:
+        shadow = f"{val_key}_auto"
+        ss[shadow] = float(auto_val or 0.0)
+        c2.number_input(label, key=shadow, disabled=True, format="%.2f",
+                        help="Fills in after the first run." if auto_val is None else "Price from the Dhan bar at this fill.")
+    else:
+        if not ss.get(val_key):
+            ss[val_key] = float(auto_val or 0.0)
+        c2.number_input(label, min_value=0.0, step=0.05, format="%.2f", key=val_key)
 
 
 def render_leg_editor(symbol: str, entry_date: date):
@@ -1677,20 +1903,11 @@ def render_leg_editor(symbol: str, entry_date: date):
                 if ss[f"pxm_l_{lid}"] == "Manual":
                     p2.number_input("Price (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxv_{lid}")
             else:
-                ss.setdefault(f"pxm_h_{lid}", "Market")
-                ss.setdefault(f"pxe_h_{lid}", "Market")
-                ss.setdefault(f"pxv_{lid}", 0.0)
-                ss.setdefault(f"pxx_{lid}", 0.0)
-                p1, p2 = st.columns(2)
-                p1.selectbox("Entry price", ["Market", "Manual"], key=f"pxm_h_{lid}",
-                             help="Market uses the Dhan bar price. Manual lets you type your own fill. "
-                                  "Dhan history has no bid or ask, so those are only available in Plan live.")
-                if ss[f"pxm_h_{lid}"] == "Manual":
-                    p2.number_input("Entry (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxv_{lid}")
-                q1, q2 = st.columns(2)
-                q1.selectbox("Exit price", ["Market", "Manual"], key=f"pxe_h_{lid}")
-                if ss[f"pxe_h_{lid}"] == "Manual":
-                    q2.number_input("Exit (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxx_{lid}")
+                ss.setdefault(f"pxa_{lid}", True)
+                ss.setdefault(f"pxax_{lid}", True)
+                auto = ss.get("auto_px", {}).get(lid, (None, None))
+                _price_box("Entry price (₹)", f"pxa_{lid}", f"pxv_{lid}", auto[0])
+                _price_box("Exit price (₹)", f"pxax_{lid}", f"pxx_{lid}", auto[1])
                 if not ss.get("basket_on", True):
                     ss.setdefault(f"ten_d_{lid}", ss.get("g_entry_date", date.today()))
                     ss.setdefault(f"ten_t_{lid}", ss.get("g_entry_time", dtime(9, 20)))
@@ -2565,8 +2782,13 @@ if go_btn:
     status = st.status("Fetching data", expanded=True)
     try:
         R = run_replay(cfg, collect_specs(), lambda m: status.write(m))
+        new_auto = {L["lid"]: (L["auto_in"], L["auto_out"]) for L in R["legs"] if L.get("lid") is not None}
+        changed = new_auto != st.session_state.get("auto_px")
+        st.session_state["auto_px"] = new_auto
         status.update(label=f"Loaded {len(R['grid'])} bars", state="complete", expanded=False)
         st.session_state["res"] = R
+        if changed:
+            st.rerun()          # refresh the price boxes in the leg editor with the Dhan prices
     except ReplayError as e:
         st.session_state["res"] = None
         status.update(label="Could not run", state="error")
@@ -2610,7 +2832,7 @@ mode = st.radio("Chart", ["Combined P&L", "Leg prices", "Spot", "Drawdown"], hor
                 label_visibility="collapsed")
 pchart(make_chart(R, mode))
 
-t1, t2, t3, t4, t5, t6 = st.tabs(["Fills", "Payoff", "Daily", "Bar data", "Greeks", "GEX"])
+t1, t2, t3, t4, t5, t6, t7 = st.tabs(["Fills", "Payoff", "Daily", "Bar data", "Greeks", "GEX", "Expiry gamma"])
 with t1:
     render_fills(R)
     st.download_button("Download fills as CSV", fills_dataframe(R).to_csv(index=False).encode(),
@@ -2626,6 +2848,7 @@ with t2:
         chips += [f'<span class="hx-chip">Break-even <b>{b:,.0f}</b></span>' for b in info["be"]]
         st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
         st.caption("Payoff at expiry from the entry prices, spot range of ±7% around the entry spot.")
+    render_hist_payoff(R)
 with t3:
     render_daily(R)
 with t4:
@@ -2636,3 +2859,5 @@ with t5:
     render_greeks(R)
 with t6:
     render_gex(R)
+with t7:
+    render_expiry_gamma(R)
