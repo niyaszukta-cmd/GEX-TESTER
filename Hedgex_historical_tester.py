@@ -2734,6 +2734,16 @@ def _leg_px(o: dict, act: str, basis: str) -> float:
     return (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
 
 
+def k_intr(S: float, K: float, typ: str) -> float:
+    return max(S - K, 0.0) if typ == "CE" else max(K - S, 0.0)
+
+
+OUTLOOK = {"Long Call": "Bullish", "Short Put": "Bullish", "Bull Call Spread": "Bullish", "Bull Put Spread": "Bullish", "Jade Lizard": "Bullish",
+           "Long Put": "Bearish", "Short Call": "Bearish", "Bear Call Spread": "Bearish", "Bear Put Spread": "Bearish",
+           "Long Straddle": "Big move", "Long Strangle": "Big move", "Short Straddle": "Range-bound", "Short Strangle": "Range-bound",
+           "Iron Condor": "Range-bound"}
+
+
 def finder_enumerate(ce: List[int], pe: List[int], atm: int, types: List[str], maxw: int, symmetric: bool) -> list:
     """Candidate strategies as (type name, [(action, CE/PE, strike), ...]) from the listed strikes."""
     out = []
@@ -2836,7 +2846,8 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
             for act, typ, k in legs:
                 o = opts[(k, typ)]
                 px = _leg_px(o, act, p["basis"])
-                if px <= 0:
+                floor = max(k_intr(S0, k, typ), 0.0)
+                if px <= 0 or px < floor - max(1.0, 0.01 * floor):     # priced below intrinsic value: stale or crossed quote
                     valid = False
                     break
                 sg = 1 if act == "BUY" else -1
@@ -2852,7 +2863,7 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
                 continue
             pay = pay * qty
             mp, ml = float(pay.max()), float(pay.min())
-            if mp <= 0:
+            if mp <= 0 or ml >= 0:      # no loss anywhere means the quotes are inconsistent, not a free trade
                 continue
             pop = float((w * (pay > 0)).sum()) * 100.0
             if pop < p["min_pop"]:
@@ -2861,10 +2872,10 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
             be = [float(xs[i] - pay[i] * (xs[i + 1] - xs[i]) / (pay[i + 1] - pay[i])) for i in range(300)
                   if sgn[i] != sgn[i + 1] and pay[i + 1] != pay[i]]
             up = sum((1 if a == "BUY" else -1) for a, t, k in legs if t == "CE")
-            rr = mp / abs(ml) if ml < 0 else 999.0
-            rows.append(dict(Expiry=f"{d:%d %b %Y}", Days=(d - today).days, Strategy=name,
-                             Legs="  ".join(f"{'B' if a == 'BUY' else 'S'} {k} {t}" for a, t, k in legs),
-                             **{"Max profit": mp, "Max loss": ml, "Reward/Risk": min(rr, 999.0),
+            rr = mp / abs(ml)
+            rows.append(dict(Expiry=f"{d:%d %b} ({(d - today).days}d)", Days=(d - today).days, Strategy=name, Outlook=OUTLOOK[name],
+                             Legs="   ".join(f"{'Buy' if a == 'BUY' else 'Sell'} {k} {t}" for a, t, k in legs),
+                             **{"Max profit": mp, "Max loss": ml, "Reward/Risk": rr,
                                 "Break-even": ", ".join(f"{b:,.0f}" for b in be[:3]),
                                 "Net premium": net * qty, "Spread %": spr,
                                 "Avg payoff in view": float(pay[vm].mean()) if vm.any() else 0.0,
@@ -2956,17 +2967,39 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     st.markdown(f'<div class="hx-sec">{len(F["df"]):,} strategies found, showing the top {len(df)} by {sort_by}</div>', unsafe_allow_html=True)
     if F["capped"]:
         st.warning(f"The search was capped at {FINDER_MAX:,} candidates per expiry. Narrow the strike range or spread width for a full search.")
-    show = df.drop(columns=["_i"])
-    ev = st.dataframe(show, hide_index=True, width="stretch", height=420, on_select="rerun", selection_mode="single-row", key="fnd_tbl",
-                      column_config={"Max profit": st.column_config.NumberColumn(format="%,.0f"), "Max loss": st.column_config.NumberColumn(format="%,.0f"),
-                                     "Reward/Risk": st.column_config.NumberColumn(format="%.2f"), "Net premium": st.column_config.NumberColumn(format="%,.0f"),
-                                     "Spread %": st.column_config.NumberColumn(format="%.1f"), "Avg payoff in view": st.column_config.NumberColumn(format="%,.0f"),
-                                     "Win % in view": st.column_config.NumberColumn(format="%.0f"), "POP %": st.column_config.NumberColumn(format="%.0f")})
+    cols = ["Expiry", "Strategy", "Outlook", "Legs", "Net premium", "Max profit", "Max loss", "Reward/Risk", "POP %", "Win % in view",
+            "Avg payoff in view", "Break-even", "Spread %", "Risk"]
+    show = df[cols]
+    tint = {"Bullish": "rgba(22,163,122,.22)", "Bearish": "rgba(229,72,77,.22)", "Range-bound": "rgba(90,162,255,.22)", "Big move": "rgba(245,158,11,.22)"}
+    sty = (show.style
+           .map(lambda v: f"background-color:{tint.get(v, 'transparent')};", subset=["Outlook"])
+           .map(lambda v: "color:#34d399;font-weight:600;", subset=["Max profit"])
+           .map(lambda v: "color:#f87171;font-weight:600;", subset=["Max loss"])
+           .map(lambda v: "color:#34d399;" if v >= 0 else "color:#f87171;", subset=["Net premium"])
+           .map(lambda v: "font-weight:700;", subset=["Strategy"]))
+    cc = st.column_config
+    ev = st.dataframe(sty, hide_index=True, width="stretch", height=440, on_select="rerun", selection_mode="single-row", key="fnd_tbl",
+                      column_config={"Expiry": cc.TextColumn(width="small"), "Strategy": cc.TextColumn(width="medium"),
+                                     "Outlook": cc.TextColumn(width="small"), "Legs": cc.TextColumn(width="large"),
+                                     "Net premium": cc.NumberColumn("Credit / debit", format="%,.0f", width="small",
+                                                                    help="Positive is a net credit received, negative is a net debit paid."),
+                                     "Max profit": cc.NumberColumn(format="%,.0f", width="small"),
+                                     "Max loss": cc.NumberColumn(format="%,.0f", width="small"),
+                                     "Reward/Risk": cc.NumberColumn("R/R", format="%.2f", width="small"),
+                                     "POP %": cc.ProgressColumn("Win chance", min_value=0, max_value=100, format="%.0f%%", width="small",
+                                                                help="Probability of profit at expiry from ATM IV."),
+                                     "Win % in view": cc.ProgressColumn("Win in view", min_value=0, max_value=100, format="%.0f%%", width="small",
+                                                                        help="Share of your expected-move band where the payoff is positive."),
+                                     "Avg payoff in view": cc.NumberColumn("Avg in view", format="%,.0f", width="small"),
+                                     "Break-even": cc.TextColumn(width="small"), "Spread %": cc.NumberColumn("Spread %", format="%.1f", width="small"),
+                                     "Risk": cc.TextColumn(width="small")})
     sel = ev.selection.rows if ev and ev.selection else []
     if not sel:
         st.caption("Select a row to see its payoff and to open it in Plan live.")
         return
     row = df.iloc[sel[0]]
+    st.markdown(f'<div class="hx-chips"><span class="hx-chip strong">{row["Strategy"]}</span><span class="hx-chip">{row["Expiry"]}</span>'
+                f'<span class="hx-chip">{row["Legs"]}</span></div>', unsafe_allow_html=True)
     item = F["store"][int(row["_i"])]
     qty = F["qty"]
     S0 = item["spot"]
