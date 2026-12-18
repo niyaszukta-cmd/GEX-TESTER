@@ -2728,7 +2728,9 @@ FINDER_MAX = 60000
 def _leg_px(o: dict, act: str, basis: str) -> float:
     bid, ask, ltp = o["bid"], o["ask"], o["ltp"]
     if basis == "Last":
-        return ltp
+        return ltp or (bid + ask) / 2.0
+    if basis == "Best":                      # passive limit price: buy at the bid, sell at the ask
+        return (bid if act == "BUY" else ask) or ltp
     if basis == "Bid/Ask":
         return (ask if act == "BUY" else bid) or ltp
     return (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
@@ -2840,6 +2842,7 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
         for name, legs in cands:
             pay = np.zeros(301)
             net = 0.0
+            net_ltp = net_best = 0.0
             width = 0.0
             midsum = 0.0
             valid = True
@@ -2853,6 +2856,8 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
                 sg = 1 if act == "BUY" else -1
                 pay += sg * (intr[(k, typ)] - px)
                 net += -sg * px
+                net_ltp += -sg * _leg_px(o, act, "Last")
+                net_best += -sg * _leg_px(o, act, "Best")
                 if o["bid"] > 0 and o["ask"] > 0:
                     width += o["ask"] - o["bid"]
                 midsum += (o["bid"] + o["ask"]) / 2.0 if o["bid"] > 0 and o["ask"] > 0 else o["ltp"]
@@ -2877,11 +2882,11 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
                              Legs="   ".join(f"{'Buy' if a == 'BUY' else 'Sell'} {k} {t}" for a, t, k in legs),
                              **{"Max profit": mp, "Max loss": ml, "Reward/Risk": rr,
                                 "Break-even": ", ".join(f"{b:,.0f}" for b in be[:3]),
-                                "Net premium": net * qty, "Spread %": spr,
+                                "Net premium": net * qty, "Net @ LTP": net_ltp * qty, "Net @ Best": net_best * qty, "Spread %": spr,
                                 "Avg payoff in view": float(pay[vm].mean()) if vm.any() else 0.0,
                                 "Win % in view": float((pay[vm] > 0).mean() * 100.0) if vm.any() else 0.0,
                                 "POP %": pop, "Risk": "Undefined" if up < 0 else "Defined"}))
-            legs_store.append(dict(legs=legs, expiry=d, T=T, spot=S0, opts=opts))
+            legs_store.append(dict(legs=legs, expiry=d, T=T, spot=S0, opts=opts, xs=xs, w=w))
     if not rows:
         raise PlanError("No strategy passed the filters. Relax the volume, spread or probability limits.")
     df = pd.DataFrame(rows)
@@ -2967,7 +2972,7 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     st.markdown(f'<div class="hx-sec">{len(F["df"]):,} strategies found, showing the top {len(df)} by {sort_by}</div>', unsafe_allow_html=True)
     if F["capped"]:
         st.warning(f"The search was capped at {FINDER_MAX:,} candidates per expiry. Narrow the strike range or spread width for a full search.")
-    cols = ["Expiry", "Strategy", "Outlook", "Legs", "Net premium", "Max profit", "Max loss", "Reward/Risk", "POP %", "Win % in view",
+    cols = ["Expiry", "Strategy", "Outlook", "Legs", "Net @ LTP", "Net @ Best", "Net premium", "Max profit", "Max loss", "Reward/Risk", "POP %", "Win % in view",
             "Avg payoff in view", "Break-even", "Spread %", "Risk"]
     show = df[cols]
     tint = {"Bullish": "rgba(22,163,122,.22)", "Bearish": "rgba(229,72,77,.22)", "Range-bound": "rgba(90,162,255,.22)", "Big move": "rgba(245,158,11,.22)"}
@@ -2975,14 +2980,18 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
            .map(lambda v: f"background-color:{tint.get(v, 'transparent')};", subset=["Outlook"])
            .map(lambda v: "color:#34d399;font-weight:600;", subset=["Max profit"])
            .map(lambda v: "color:#f87171;font-weight:600;", subset=["Max loss"])
-           .map(lambda v: "color:#34d399;" if v >= 0 else "color:#f87171;", subset=["Net premium"])
+           .map(lambda v: "color:#34d399;" if v >= 0 else "color:#f87171;", subset=["Net premium", "Net @ LTP", "Net @ Best"])
            .map(lambda v: "font-weight:700;", subset=["Strategy"]))
     cc = st.column_config
     ev = st.dataframe(sty, hide_index=True, width="stretch", height=440, on_select="rerun", selection_mode="single-row", key="fnd_tbl",
                       column_config={"Expiry": cc.TextColumn(width="small"), "Strategy": cc.TextColumn(width="medium"),
                                      "Outlook": cc.TextColumn(width="small"), "Legs": cc.TextColumn(width="large"),
-                                     "Net premium": cc.NumberColumn("Credit / debit", format="%,.0f", width="small",
+                                     "Net premium": cc.NumberColumn("Sidebar basis", format="%,.0f", width="small",
                                                                     help="Positive is a net credit received, negative is a net debit paid."),
+                                     "Net @ LTP": cc.NumberColumn("At LTP", format="%,.0f", width="small",
+                                                                  help="Credit or debit if both legs traded at their last traded prices."),
+                                     "Net @ Best": cc.NumberColumn("Best price", format="%,.0f", width="small",
+                                                                   help="Best case with limit orders: buy at the bid, sell at the ask. It may not fill."),
                                      "Max profit": cc.NumberColumn(format="%,.0f", width="small"),
                                      "Max loss": cc.NumberColumn(format="%,.0f", width="small"),
                                      "Reward/Risk": cc.NumberColumn("R/R", format="%.2f", width="small"),
@@ -3024,6 +3033,34 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
                     plot_bgcolor="rgba(0,0,0,0)", xaxis_title="Spot at expiry")
     f.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False, tickprefix="₹")
     pchart(f)
+    st.markdown('<div class="hx-sec">Fill price comparison</div>', unsafe_allow_html=True)
+    bases = [("LTP", "Last"), ("Mid", "Mid"), ("Best price", "Best"), ("Market fill", "Bid/Ask")]
+    intr_sum = np.zeros(301)
+    for act, typ, k in item["legs"]:
+        sg = 1 if act == "BUY" else -1
+        intr_sum += sg * (np.maximum(xs - k, 0.0) if typ == "CE" else np.maximum(k - xs, 0.0))
+    comp = {}
+    for label, b in bases:
+        nb = sum(-(1 if a == "BUY" else -1) * _leg_px(item["opts"][(k, t)], a, b) for a, t, k in item["legs"])
+        pb = (intr_sum + nb) * qty
+        sgb = np.sign(pb)
+        be = [float(xs[i] - pb[i] * (xs[i + 1] - xs[i]) / (pb[i + 1] - pb[i])) for i in range(300) if sgb[i] != sgb[i + 1] and pb[i + 1] != pb[i]]
+        mpb, mlb = float(pb.max()), float(pb.min())
+        comp[label] = {"Net credit / (debit)": nb * qty, "Max profit": mpb, "Max loss": mlb,
+                       "Reward / risk": (mpb / abs(mlb)) if mlb < 0 else float("nan"),
+                       "Break-even": ", ".join(f"{x:,.0f}" for x in be[:3]) or "none",
+                       "Win chance %": float((item["w"] * (pb > 0)).sum() * 100.0)}
+    ct = pd.DataFrame(comp)
+    best_v, mkt_v = comp["Best price"], comp["Market fill"]
+    cost = best_v["Net credit / (debit)"] - mkt_v["Net credit / (debit)"]
+    fm = lambda v: "-" if isinstance(v, float) and v != v else (f"{v:,.2f}" if isinstance(v, float) and abs(v) < 100 else (f"{v:,.0f}" if isinstance(v, (int, float)) else v))
+    st.dataframe(ct.apply(lambda c: c.map(fm)), width="stretch")
+    st.markdown(f'<div class="hx-chips"><span class="hx-chip">Crossing the spread costs <b class="neg">{money(cost)}</b> versus the best price</span>'
+                f'<span class="hx-chip">Win chance moves <b>{comp["Market fill"]["Win chance %"]:.0f}%</b> at market to <b>{comp["Best price"]["Win chance %"]:.0f}%</b> at best</span></div>',
+                unsafe_allow_html=True)
+    st.caption("LTP is the last traded price and may be stale. Mid is halfway between bid and ask. Best price assumes limit orders fill at "
+               "the favourable side (buy at the bid, sell at the ask), which is not guaranteed. Market fill buys at the ask and sells at the bid, "
+               "so it is the realistic floor. Check profitability against Market fill.")
     dl, th = _finder_greeks(item, qty)
     legs_txt = [dict(Leg=f"{a} {k} {t}", Expiry=f"{item['expiry']:%d %b}", Price=round(_leg_px(item['opts'][(k, t)], a, basis), 2),
                      Bid=item["opts"][(k, t)]["bid"], Ask=item["opts"][(k, t)]["ask"], IV=round(item["opts"][(k, t)]["iv"] * 100, 1),
