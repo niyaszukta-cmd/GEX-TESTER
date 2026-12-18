@@ -2843,7 +2843,7 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
         cands = finder_enumerate(ce, pe, atm, p["types"], p["maxw"], p["sym"])
         if len(cands) > FINDER_MAX:
             capped, cands = True, cands[:FINDER_MAX]
-        xs = np.linspace(S0 * 0.85, S0 * 1.15, 301)
+        xs = np.linspace(S0 * 0.80, S0 * 1.20, 401)
         intr = {(k, t): (np.maximum(xs - k, 0.0) if t == "CE" else np.maximum(k - xs, 0.0)) for (k, t) in opts}
         T = max(0.0, (_expiry_dt(d) - now).total_seconds()) / (365 * 86400)
         gk = {}
@@ -2869,7 +2869,7 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
             continue
         qty = lot * p["lots"]
         for name, legs in cands:
-            pay = np.zeros(301)
+            pay = np.zeros(401)
             net = 0.0
             net_ltp = net_best = 0.0
             width = 0.0
@@ -2923,7 +2923,7 @@ def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
             if pop < p["min_pop"]:
                 continue
             sgn = np.sign(pay)
-            be = [float(xs[i] - pay[i] * (xs[i + 1] - xs[i]) / (pay[i + 1] - pay[i])) for i in range(300)
+            be = [float(xs[i] - pay[i] * (xs[i + 1] - xs[i]) / (pay[i + 1] - pay[i])) for i in range(400)
                   if sgn[i] != sgn[i + 1] and pay[i + 1] != pay[i]]
             if gf["be_inside"] and gex["put_wall"] and gex["call_wall"] and not (be and all(min(gex["put_wall"], gex["call_wall"]) <= b <= max(gex["put_wall"], gex["call_wall"]) for b in be)):
                 continue
@@ -2982,11 +2982,10 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     base = SYMBOLS[symbol]["base"]
     stp = float(SYMBOLS[symbol]["step"])
     if unit == "Points":
-        pmax = float(round(base * 0.2 / stp) * stp)
-        view = r1[1].slider("Expected spot move (points)", -pmax, pmax, (float(round(base * 0.05 / stp) * stp), float(round(base * 0.10 / stp) * stp)),
-                            step=stp, key=f"fnd_view_pts_{symbol}",
-                            help="Where you expect the index to be at expiry, as points above or below the current level. "
+        view = r1[1].slider("Expected spot move (points)", -5000, 5000, (250, 750), step=25, key=f"fnd_view_pts2_{symbol}",
+                            help="Where you expect the index to be at expiry, as points above or below the current level, from -5000 to +5000. "
                                  "'Avg payoff in view' and 'Win % in view' are measured inside this band.")
+        view = (float(view[0]), float(view[1]))
         F0 = ss.get("finder")
         ref = F0["spot"] if F0 else base
         r1[1].caption(f"About {view[0] / ref * 100:+.1f}% to {view[1] / ref * 100:+.1f}% from {ref:,.0f}")
@@ -3033,7 +3032,7 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
                    "Calls count positive and puts negative. The call wall is the strike with the most call GEX and the put wall the strike with the most put GEX.")
     run_btn = r3[3].button("Find strategies", type="primary", width="stretch", key="fnd_go")
     st.caption(f"Pricing uses the '{basis}' setting in the sidebar. Max profit, max loss and break-evens come from the expiry payoff over "
-               "spot ±15% for the quantity above. 'Undefined' risk means a net short call exposure, so the loss is not capped.")
+               "spot ±20% for the quantity above. 'Undefined' risk means a net short call exposure, so the loss is not capped.")
     if run_btn:
         if not types:
             st.warning("Choose at least one strategy type.")
@@ -3119,8 +3118,8 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     item = F["store"][int(row["_i"])]
     qty = F["qty"]
     S0 = item["spot"]
-    xs = np.linspace(S0 * 0.85, S0 * 1.15, 301)
-    pay = np.zeros(301)
+    xs = np.linspace(S0 * 0.80, S0 * 1.20, 401)
+    pay = np.zeros(401)
     for act, typ, k in item["legs"]:
         px = _leg_px(item["opts"][(k, typ)], act, basis)
         sg = 1 if act == "BUY" else -1
@@ -3146,7 +3145,7 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
     pchart(f)
     st.markdown('<div class="hx-sec">Fill price comparison</div>', unsafe_allow_html=True)
     bases = [("LTP", "Last"), ("Mid", "Mid"), ("Best price", "Best"), ("Market fill", "Bid/Ask")]
-    intr_sum = np.zeros(301)
+    intr_sum = np.zeros(401)
     for act, typ, k in item["legs"]:
         sg = 1 if act == "BUY" else -1
         intr_sum += sg * (np.maximum(xs - k, 0.0) if typ == "CE" else np.maximum(k - xs, 0.0))
@@ -3155,7 +3154,7 @@ def render_finder(source: str, symbol: str, lot: int, basis: str):
         nb = sum(-(1 if a == "BUY" else -1) * _leg_px(item["opts"][(k, t)], a, b) for a, t, k in item["legs"])
         pb = (intr_sum + nb) * qty
         sgb = np.sign(pb)
-        be = [float(xs[i] - pb[i] * (xs[i + 1] - xs[i]) / (pb[i + 1] - pb[i])) for i in range(300) if sgb[i] != sgb[i + 1] and pb[i + 1] != pb[i]]
+        be = [float(xs[i] - pb[i] * (xs[i + 1] - xs[i]) / (pb[i + 1] - pb[i])) for i in range(400) if sgb[i] != sgb[i + 1] and pb[i + 1] != pb[i]]
         mpb, mlb = float(pb.max()), float(pb.min())
         comp[label] = {"Net credit / (debit)": nb * qty, "Max profit": mpb, "Max loss": mlb,
                        "Reward / risk": (mpb / abs(mlb)) if mlb < 0 else float("nan"),
