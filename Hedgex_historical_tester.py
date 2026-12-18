@@ -1713,6 +1713,7 @@ TEMPLATES = {
 }
 MODES = ["Fixed strike", "ATM offset", "Closest premium"]
 PX_LIVE = ["Plan default", "Bid/Ask", "Mid", "Last", "Manual"]
+PX_AUTO = PX_LIVE[:-1]
 VAL_DEFAULT = {"ATM offset": 0.0, "Fixed strike": 0.0, "Closest premium": 100.0}
 
 
@@ -1764,7 +1765,7 @@ def cb_duplicate(lid):
     mode = ss[f"mode_{lid}"]
     new = _new_leg(ss[f"act_{lid}"], ss[f"typ_{lid}"], 1, mode, ss.get(f"val_{lid}_{mode}", 0.0), ss[f"lots_{lid}"],
                    exp=ss[f"exp_{lid}"], after=lid)
-    for k in ("on", "pxm_l", "pxa", "pxax", "pxv", "pxx", "ct", "ten_d", "ten_t", "tex_d", "tex_t"):
+    for k in ("on", "pxm_l", "pxal", "pxa", "pxax", "pxv", "pxx", "ct", "ten_d", "ten_t", "tex_d", "tex_t"):
         if f"{k}_{lid}" in ss:
             ss[f"{k}_{new}"] = ss[f"{k}_{lid}"]
 
@@ -1799,12 +1800,31 @@ def collect_specs(active_only: bool = True) -> List[dict]:
                         cdate=ss.get(f"cdate_{lid}"), mode=mode, val=ss.get(f"val_{lid}_{mode}", 0.0),
                         lots=ss[f"lots_{lid}"],
                         lid=lid,
-                        pxm=ss.get(f"pxm_l_{lid}", "Plan default") if live else ("Market" if ss.get(f"pxa_{lid}", True) else "Manual"),
+                        pxm=(ss.get(f"pxm_l_{lid}", "Plan default") if ss.get(f"pxal_{lid}", True) else "Manual") if live else ("Market" if ss.get(f"pxa_{lid}", True) else "Manual"),
                         pxv=float(ss.get(f"pxv_{lid}", 0.0) or 0.0),
                         pxe="Market" if ss.get(f"pxax_{lid}", True) else "Manual", pxx=float(ss.get(f"pxx_{lid}", 0.0) or 0.0),
                         tm=(dict(ten_d=ss[f"ten_d_{lid}"], ten_t=ss[f"ten_t_{lid}"], tex_d=ss[f"tex_d_{lid}"], tex_t=ss[f"tex_t_{lid}"])
                             if (not live and not ss.get("basket_on", True) and f"ten_d_{lid}" in ss) else None)))
     return out
+
+
+def cb_step(key: str, delta, lo, hi):
+    v = float(st.session_state.get(key, 0) or 0) + delta
+    v = max(lo, v) if lo is not None else v
+    v = min(hi, v) if hi is not None else v
+    st.session_state[key] = int(v) if isinstance(delta, int) else float(v)
+
+
+def _step_input(label: str, key: str, step, lo, hi, help=None, integer: bool = False):
+    """Number box with explicit minus and plus buttons (Streamlit hides its own steppers in narrow sidebars)."""
+    c0, c1, c2 = st.columns([4, 1, 1], vertical_alignment="bottom")
+    kw = dict(key=key, step=step, min_value=lo if integer else (float(lo) if lo is not None else None),
+              max_value=hi if integer else (float(hi) if hi is not None else None), help=help)
+    if not integer:
+        kw["format"] = "%g"
+    c0.number_input(label, **kw)
+    c1.button("−", key=f"{key}__m", on_click=cb_step, args=(key, -step, lo, hi), use_container_width=True, help=f"Down by {step:g}")
+    c2.button("+", key=f"{key}__p", on_click=cb_step, args=(key, step, lo, hi), use_container_width=True, help=f"Up by {step:g}")
 
 
 def _price_box(label: str, auto_key: str, val_key: str, auto_val):
@@ -1876,32 +1896,31 @@ def render_leg_editor(symbol: str, entry_date: date):
                 ss[f"mode_{lid}"] = "Fixed strike"
             st.selectbox("Strike selection", MODES, key=f"mode_{lid}")
             mode = ss[f"mode_{lid}"]
-            v1, v2 = st.columns(2)
             if mode == "ATM offset":
-                v1.number_input("Steps from ATM", key=f"val_{lid}_{mode}", step=1.0, format="%g",
-                                min_value=-float(UI_MAX_OFFSET), max_value=float(UI_MAX_OFFSET),
-                                help="Number of strikes from ATM: CE +3 is three strikes above spot, PE -3 is three below. "
-                                     "To enter an exact strike such as 26300, use 'Fixed strike'.")
+                _step_input("Steps from ATM", f"val_{lid}_{mode}", 1.0, -float(UI_MAX_OFFSET), float(UI_MAX_OFFSET),
+                            help="Number of strikes from ATM: CE +3 is three strikes above spot, PE -3 is three below. "
+                                 "To enter an exact strike such as 26300, use 'Fixed strike'.")
             elif mode == "Fixed strike":
                 step = SYMBOLS[symbol]["step"]
                 if f"val_{lid}_{mode}" not in ss:
                     ss[f"val_{lid}_{mode}"] = float(round(SYMBOLS[symbol]["base"] / step) * step)
-                v1.number_input("Strike", key=f"val_{lid}_{mode}", step=float(step), format="%g", min_value=1.0,
-                                help="The exact strike to replay. Any listed strike can be entered.")
+                _step_input("Strike", f"val_{lid}_{mode}", float(step), 1.0, None,
+                            help="The exact strike to replay. Use − and + to move one strike at a time, or type any listed strike.")
             else:
                 if f"val_{lid}_{mode}" not in ss:
                     ss[f"val_{lid}_{mode}"] = VAL_DEFAULT[mode]
-                v1.number_input("Target premium (₹)", key=f"val_{lid}_{mode}", step=5.0, format="%g")
-            v2.number_input("Lots", min_value=1, step=1, key=f"lots_{lid}")
+                _step_input("Target premium (₹)", f"val_{lid}_{mode}", 5.0, 0.0, None)
+            _step_input("Lots", f"lots_{lid}", 1, 1, None, integer=True)
             if ss.get("app_mode") == "Plan live":
-                ss.setdefault(f"pxm_l_{lid}", "Plan default")
+                if ss.get(f"pxm_l_{lid}") not in PX_AUTO:
+                    ss[f"pxm_l_{lid}"] = "Plan default"
+                ss.setdefault(f"pxal_{lid}", True)
                 ss.setdefault(f"pxv_{lid}", 0.0)
-                p1, p2 = st.columns(2)
-                p1.selectbox("Entry price", PX_LIVE, key=f"pxm_l_{lid}",
+                auto = ss.get("auto_px_live", {}).get(lid)
+                st.selectbox("Auto price from", PX_AUTO, key=f"pxm_l_{lid}", disabled=not ss[f"pxal_{lid}"],
                              help="Plan default follows the 'Entry price' setting above. Bid/Ask means buys at the ask and "
-                                  "sells at the bid. Manual lets you type the price you expect to get.")
-                if ss[f"pxm_l_{lid}"] == "Manual":
-                    p2.number_input("Price (₹)", min_value=0.0, step=0.05, format="%.2f", key=f"pxv_{lid}")
+                                  "sells at the bid. Used while Auto is ticked.")
+                _price_box("Entry price (₹)", f"pxal_{lid}", f"pxv_{lid}", auto[1] if auto else None)
             else:
                 ss.setdefault(f"pxa_{lid}", True)
                 ss.setdefault(f"pxax_{lid}", True)
@@ -2176,15 +2195,18 @@ def build_plan(source: str, symbol: str, lot: int, specs: List[dict], basis: str
             px = (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
         if px <= 0:
             raise PlanError(f"No live price for {symbol} {K} {typ} {d:%d %b}.")
+        mkt_basis = basis if pm in ("Plan default", "Manual") else pm
+        mkt_px = ltp if mkt_basis == "Last" else ((ask if act == "BUY" else bid) or ltp) if mkt_basis == "Bid/Ask" else (
+            (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp)
         T = max(0.0, (_expiry_dt(d) - now).total_seconds()) / (365 * 86400)
         iv = o["iv"]
         approx_iv = False
         if iv <= 0:
             iv, approx_iv = 0.15, True
         mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
-        legs.append(dict(act=act, typ=typ, K=K, expiry=d, lots=int(sp["lots"]), qty=int(sp["lots"]) * lot,
+        legs.append(dict(lid=sp.get("lid"), act=act, typ=typ, K=K, expiry=d, lots=int(sp["lots"]), qty=int(sp["lots"]) * lot,
                          sign=1 if act == "BUY" else -1, px=float(px), bid=bid, ask=ask, ltp=ltp, iv=iv, T=T,
-                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv, src=bas, sid=o.get("sid", ""),
+                         oi=o["oi"], vol=o["vol"], approx_iv=approx_iv, src=bas, mkt_px=float(mkt_px), sid=o.get("sid", ""),
                          spread=((ask - bid) / mid * 100.0) if mid > 0 else None,
                          name=f"{symbol} {K} {typ} {d:%d %b}"))
     # ATM IV of the earliest expiry, used for the probability estimate
@@ -2327,7 +2349,8 @@ def cb_load_plan():
         st.session_state["_fx_sym"] = pl["symbol"]
     for sp in pl["legs"]:
         lid = _new_leg(sp["act"], sp["type"], 1, sp["mode"], sp["val"], sp["lots"], exp=sp["exp"])
-        st.session_state[f"pxm_l_{lid}"] = sp.get("pxm") if sp.get("pxm") in PX_LIVE else "Plan default"
+        st.session_state[f"pxm_l_{lid}"] = sp.get("pxm") if sp.get("pxm") in PX_AUTO else "Plan default"
+        st.session_state[f"pxal_{lid}"] = sp.get("pxm") != "Manual"
         st.session_state[f"pxv_{lid}"] = float(sp.get("pxv") or 0.0)
         st.session_state[f"on_{lid}"] = bool(sp.get("on", True))
         if sp.get("cdate"):
@@ -2663,7 +2686,16 @@ def planner_body(source: str, symbol: str, lot: int, basis: str):
     except RuntimeError as e:
         st.error(f"{e} Nothing was cached for the failed request, so you can refresh.")
         return
+    prev = ss.get("auto_px_live", {})
+    cur = {L["lid"]: (L["K"], L["px"]) for L in plan["legs"] if L.get("lid") is not None}
+    # price of an Auto leg is what the plan used; a manual leg keeps showing the market side so Auto can be re-ticked
+    for L in plan["legs"]:
+        if L.get("lid") is not None and L["src"] == "Manual":
+            cur[L["lid"]] = (L["K"], L["mkt_px"])
+    ss["auto_px_live"] = cur
     render_plan(plan, plan_stats(plan))
+    if any(lid not in prev or prev[lid][0] != v[0] for lid, v in cur.items()):
+        st.rerun(scope="app")           # refresh the price boxes in the leg editor
 
 
 @st.fragment
