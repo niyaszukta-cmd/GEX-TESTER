@@ -2718,14 +2718,304 @@ def cb_refresh():
 
 
 # ============================================================================
+# STRATEGY FINDER
+# ============================================================================
+FINDER_TYPES = ["Long Call", "Short Call", "Long Put", "Short Put", "Bull Call Spread", "Bear Call Spread", "Bull Put Spread",
+                "Bear Put Spread", "Long Straddle", "Short Straddle", "Long Strangle", "Short Strangle", "Iron Condor", "Jade Lizard"]
+FINDER_MAX = 60000
+
+
+def _leg_px(o: dict, act: str, basis: str) -> float:
+    bid, ask, ltp = o["bid"], o["ask"], o["ltp"]
+    if basis == "Last":
+        return ltp
+    if basis == "Bid/Ask":
+        return (ask if act == "BUY" else bid) or ltp
+    return (bid + ask) / 2.0 if bid > 0 and ask > 0 else ltp
+
+
+def finder_enumerate(ce: List[int], pe: List[int], atm: int, types: List[str], maxw: int, symmetric: bool) -> list:
+    """Candidate strategies as (type name, [(action, CE/PE, strike), ...]) from the listed strikes."""
+    out = []
+    ice = {k: i for i, k in enumerate(ce)}
+    ipe = {k: i for i, k in enumerate(pe)}
+    both = sorted(set(ce) & set(pe))
+    ia = min(range(len(both)), key=lambda i: abs(both[i] - atm)) if both else 0
+    T = set(types)
+    for k in ce:
+        if "Long Call" in T: out.append(("Long Call", [("BUY", "CE", k)]))
+        if "Short Call" in T: out.append(("Short Call", [("SELL", "CE", k)]))
+    for k in pe:
+        if "Long Put" in T: out.append(("Long Put", [("BUY", "PE", k)]))
+        if "Short Put" in T: out.append(("Short Put", [("SELL", "PE", k)]))
+    for a, k1 in enumerate(ce):
+        for k2 in ce[a + 1:a + 1 + maxw]:
+            if "Bull Call Spread" in T: out.append(("Bull Call Spread", [("BUY", "CE", k1), ("SELL", "CE", k2)]))
+            if "Bear Call Spread" in T: out.append(("Bear Call Spread", [("SELL", "CE", k1), ("BUY", "CE", k2)]))
+    for a, k1 in enumerate(pe):
+        for k2 in pe[a + 1:a + 1 + maxw]:
+            if "Bull Put Spread" in T: out.append(("Bull Put Spread", [("BUY", "PE", k1), ("SELL", "PE", k2)]))
+            if "Bear Put Spread" in T: out.append(("Bear Put Spread", [("SELL", "PE", k1), ("BUY", "PE", k2)]))
+    for k in both:
+        if "Long Straddle" in T: out.append(("Long Straddle", [("BUY", "CE", k), ("BUY", "PE", k)]))
+        if "Short Straddle" in T: out.append(("Short Straddle", [("SELL", "CE", k), ("SELL", "PE", k)]))
+    if "Long Strangle" in T or "Short Strangle" in T:
+        for i, kp in enumerate(both):
+            for j in range(i + 1, min(len(both), i + 1 + 2 * maxw)):
+                kc = both[j]
+                if not (kp <= atm <= kc):
+                    continue
+                if symmetric and (ia - i) != (j - ia):
+                    continue
+                if "Long Strangle" in T: out.append(("Long Strangle", [("BUY", "PE", kp), ("BUY", "CE", kc)]))
+                if "Short Strangle" in T: out.append(("Short Strangle", [("SELL", "PE", kp), ("SELL", "CE", kc)]))
+    puts_otm = [k for k in pe if k <= atm]
+    calls_otm = [k for k in ce if k >= atm]
+    if "Iron Condor" in T:
+        for kps in puts_otm:
+            ip = ipe[kps]
+            for kpl in pe[max(0, ip - maxw):ip]:
+                for kcs in calls_otm:
+                    ic = ice[kcs]
+                    for kcl in ce[ic + 1:ic + 1 + maxw]:
+                        if symmetric and not (ia - both.index(kps) == (both.index(kcs) - ia if kcs in both and kps in both else -1)
+                                              and (ip - ipe[kpl]) == (ice[kcl] - ic)):
+                            continue
+                        out.append(("Iron Condor", [("BUY", "PE", kpl), ("SELL", "PE", kps), ("SELL", "CE", kcs), ("BUY", "CE", kcl)]))
+                        if len(out) > FINDER_MAX:
+                            return out
+    if "Jade Lizard" in T:
+        for kp in puts_otm:
+            for kc1 in calls_otm:
+                ic = ice[kc1]
+                for kc2 in ce[ic + 1:ic + 1 + maxw]:
+                    out.append(("Jade Lizard", [("SELL", "PE", kp), ("SELL", "CE", kc1), ("BUY", "CE", kc2)]))
+    return out
+
+
+def run_finder(source: str, symbol: str, lot: int, p: dict) -> dict:
+    today = plan_ref_date()
+    listed = [d for d in expiries_cached(source, symbol, today.isoformat()) if p["d0"] <= d <= p["d1"]][:p["max_exp"]]
+    if not listed:
+        raise PlanError("No listed expiry falls inside that date window. Widen the window.")
+    rows, legs_store, capped = [], [], False
+    now = now_ist()
+    for d in listed:
+        ch = chain_cached(source, symbol, d.isoformat(), p["nonce"])
+        S0, opts = ch["spot"], ch["opts"]
+        step = SYMBOLS[symbol]["step"]
+        atm = int(round(S0 / step) * step)
+        ok = lambda k, t: ((k, t) in opts and opts[(k, t)]["oi"] >= p["min_oi"] and opts[(k, t)]["vol"] >= p["min_vol"]
+                           and opts[(k, t)]["ltp"] + opts[(k, t)]["bid"] + opts[(k, t)]["ask"] > 0)
+        allk = sorted({k for (k, _) in opts})
+        near = sorted(allk, key=lambda k: abs(k - atm))[: 2 * p["nstrikes"] + 1]
+        win = set(near)
+        ce = sorted(k for k in win if ok(k, "CE"))
+        pe = sorted(k for k in win if ok(k, "PE"))
+        cands = finder_enumerate(ce, pe, atm, p["types"], p["maxw"], p["sym"])
+        if len(cands) > FINDER_MAX:
+            capped, cands = True, cands[:FINDER_MAX]
+        xs = np.linspace(S0 * 0.85, S0 * 1.15, 301)
+        intr = {(k, t): (np.maximum(xs - k, 0.0) if t == "CE" else np.maximum(k - xs, 0.0)) for (k, t) in opts}
+        T = max(0.0, (_expiry_dt(d) - now).total_seconds()) / (365 * 86400)
+        ivs = [opts[(atm, t)]["iv"] for t in ("CE", "PE") if (atm, t) in opts and opts[(atm, t)]["iv"] > 0]
+        sig = max(float(np.mean(ivs)) if ivs else 0.15, 0.05)
+        Te = max(T, 1.0 / (365 * 24))
+        mu = math.log(S0) - sig * sig * Te / 2.0
+        w = np.exp(-((np.log(xs) - mu) ** 2) / (2 * sig * sig * Te)) / xs
+        w = w / w.sum()
+        lo, hi = S0 * (1 + p["view"][0] / 100.0), S0 * (1 + p["view"][1] / 100.0)
+        vm = (xs >= lo) & (xs <= hi)
+        qty = lot * p["lots"]
+        for name, legs in cands:
+            pay = np.zeros(301)
+            net = 0.0
+            width = 0.0
+            midsum = 0.0
+            valid = True
+            for act, typ, k in legs:
+                o = opts[(k, typ)]
+                px = _leg_px(o, act, p["basis"])
+                if px <= 0:
+                    valid = False
+                    break
+                sg = 1 if act == "BUY" else -1
+                pay += sg * (intr[(k, typ)] - px)
+                net += -sg * px
+                if o["bid"] > 0 and o["ask"] > 0:
+                    width += o["ask"] - o["bid"]
+                midsum += (o["bid"] + o["ask"]) / 2.0 if o["bid"] > 0 and o["ask"] > 0 else o["ltp"]
+            if not valid:
+                continue
+            spr = width / midsum * 100.0 if midsum > 0 else 0.0
+            if spr > p["max_spread"]:
+                continue
+            pay = pay * qty
+            mp, ml = float(pay.max()), float(pay.min())
+            if mp <= 0:
+                continue
+            pop = float((w * (pay > 0)).sum()) * 100.0
+            if pop < p["min_pop"]:
+                continue
+            sgn = np.sign(pay)
+            be = [float(xs[i] - pay[i] * (xs[i + 1] - xs[i]) / (pay[i + 1] - pay[i])) for i in range(300)
+                  if sgn[i] != sgn[i + 1] and pay[i + 1] != pay[i]]
+            up = sum((1 if a == "BUY" else -1) for a, t, k in legs if t == "CE")
+            rr = mp / abs(ml) if ml < 0 else 999.0
+            rows.append(dict(Expiry=f"{d:%d %b %Y}", Days=(d - today).days, Strategy=name,
+                             Legs="  ".join(f"{'B' if a == 'BUY' else 'S'} {k} {t}" for a, t, k in legs),
+                             **{"Max profit": mp, "Max loss": ml, "Reward/Risk": min(rr, 999.0),
+                                "Break-even": ", ".join(f"{b:,.0f}" for b in be[:3]),
+                                "Net premium": net * qty, "Spread %": spr,
+                                "Avg payoff in view": float(pay[vm].mean()) if vm.any() else 0.0,
+                                "Win % in view": float((pay[vm] > 0).mean() * 100.0) if vm.any() else 0.0,
+                                "POP %": pop, "Risk": "Undefined" if up < 0 else "Defined"}))
+            legs_store.append(dict(legs=legs, expiry=d, T=T, spot=S0, opts=opts))
+    if not rows:
+        raise PlanError("No strategy passed the filters. Relax the volume, spread or probability limits.")
+    df = pd.DataFrame(rows)
+    df["_i"] = np.arange(len(df))
+    return dict(df=df, store=legs_store, capped=capped, view=p["view"], spot=float(legs_store[0]["spot"]), fetched=now_ist().strftime("%H:%M:%S"),
+                qty=lot * p["lots"], expiries=listed)
+
+
+def _finder_greeks(item: dict, qty: int) -> tuple:
+    dl = th = 0.0
+    for act, typ, k in item["legs"]:
+        iv = item["opts"][(k, typ)]["iv"] or 0.15
+        g = bs_greeks(typ, item["spot"], k, item["T"], iv)
+        sg = 1 if act == "BUY" else -1
+        dl += sg * g["delta"] * qty
+        th += sg * g["theta"] * qty
+    return dl, th
+
+
+def cb_finder_open(idx: int):
+    F = st.session_state.get("finder")
+    if not F:
+        return
+    item = F["store"][idx]
+    cb_clear()
+    for act, typ, k in item["legs"]:
+        lid = _new_leg(act, typ, 1, "Fixed strike", k, st.session_state.get("fnd_lots", 1), exp="Custom date")
+        st.session_state[f"cdate_{lid}"] = item["expiry"]
+    st.session_state["app_mode"] = "Plan live"
+
+
+def render_finder(source: str, symbol: str, lot: int, basis: str):
+    ss = st.session_state
+    today = plan_ref_date()
+    st.markdown('<div class="hx-sec">Search</div>', unsafe_allow_html=True)
+    r1 = st.columns([1.3, 1, 1, 1])
+    win = r1[0].date_input("Expiry window", value=(today, today + timedelta(days=14)), min_value=today, key="fnd_win")
+    d0, d1 = (win[0], win[1]) if isinstance(win, (tuple, list)) and len(win) == 2 else (today, today + timedelta(days=14))
+    view = r1[1].slider("Expected spot move (%)", -20.0, 20.0, (5.0, 10.0), step=0.5, key="fnd_view",
+                        help="Where you expect the index to be at expiry, as a percent move from now. 'Avg payoff in view' and "
+                             "'Win % in view' are measured inside this band.")
+    lots = r1[2].number_input("Lots", min_value=1, step=1, value=1, key="fnd_lots")
+    max_exp = r1[3].number_input("Max expiries", min_value=1, max_value=6, value=3, step=1, key="fnd_maxexp",
+                                 help="Each expiry is one Dhan option chain call, about 3 seconds apart on live data.")
+    types = st.multiselect("Strategy types", FINDER_TYPES, default=FINDER_TYPES, key="fnd_types")
+    r2 = st.columns(5)
+    maxw = int(r2[0].number_input("Max spread width (strikes apart)", min_value=1, max_value=30, value=8, step=1, key="fnd_w"))
+    nstr = int(r2[1].number_input("Strikes each side of ATM", min_value=3, max_value=40, value=15, step=1, key="fnd_ns"))
+    min_oi = int(r2[2].number_input("Min open interest per leg", min_value=0, value=1000, step=500, key="fnd_oi"))
+    min_vol = int(r2[3].number_input("Min volume per leg", min_value=0, value=0, step=100, key="fnd_vol"))
+    max_sp = float(r2[4].number_input("Max bid-ask spread %", min_value=0.0, value=15.0, step=1.0, key="fnd_sp",
+                                      help="Sum of the legs' bid-ask gaps as a percent of the legs' combined premium."))
+    r3 = st.columns([1, 1, 1, 1])
+    min_pop = float(r3[0].number_input("Min probability of profit %", min_value=0.0, max_value=100.0, value=15.0, step=5.0, key="fnd_pop",
+                                       help="Lognormal estimate from ATM IV at the expiry. Filters out cheap far strikes that almost never pay."))
+    sym = r3[1].checkbox("Symmetric strikes", value=False, key="fnd_sym", help="Strangles and condors with equal distance from ATM on both sides.")
+    sort_by = r3[2].selectbox("Sort by", ["Reward/Risk", "Avg payoff in view", "Win % in view", "POP %", "Max profit"], key="fnd_sort")
+    run_btn = r3[3].button("Find strategies", type="primary", width="stretch", key="fnd_go")
+    st.caption(f"Pricing uses the '{basis}' setting in the sidebar. Max profit, max loss and break-evens come from the expiry payoff over "
+               "spot ±15% for the quantity above. 'Undefined' risk means a net short call exposure, so the loss is not capped.")
+    if run_btn:
+        if not types:
+            st.warning("Choose at least one strategy type.")
+            return
+        try:
+            with st.spinner("Reading option chains and building strategies"):
+                ss["finder"] = run_finder(source, symbol, lot, dict(d0=d0, d1=d1, view=view, lots=int(lots), max_exp=int(max_exp), types=types,
+                                                                     maxw=maxw, nstrikes=nstr, min_oi=min_oi, min_vol=min_vol, max_spread=max_sp,
+                                                                     min_pop=min_pop, sym=sym, basis=basis, nonce=ss.get("chain_nonce", 0)))
+        except PlanError as e:
+            ss["finder"] = None
+            st.warning(str(e))
+            return
+        except RuntimeError as e:
+            ss["finder"] = None
+            st.error(str(e))
+            return
+    F = ss.get("finder")
+    if not F:
+        st.info("Set your view and filters, then press 'Find strategies'.")
+        return
+    df = F["df"].sort_values(sort_by, ascending=False).head(400).reset_index(drop=True)
+    st.markdown(f'<div class="hx-sec">{len(F["df"]):,} strategies found, showing the top {len(df)} by {sort_by}</div>', unsafe_allow_html=True)
+    if F["capped"]:
+        st.warning(f"The search was capped at {FINDER_MAX:,} candidates per expiry. Narrow the strike range or spread width for a full search.")
+    show = df.drop(columns=["_i"])
+    ev = st.dataframe(show, hide_index=True, width="stretch", height=420, on_select="rerun", selection_mode="single-row", key="fnd_tbl",
+                      column_config={"Max profit": st.column_config.NumberColumn(format="%,.0f"), "Max loss": st.column_config.NumberColumn(format="%,.0f"),
+                                     "Reward/Risk": st.column_config.NumberColumn(format="%.2f"), "Net premium": st.column_config.NumberColumn(format="%,.0f"),
+                                     "Spread %": st.column_config.NumberColumn(format="%.1f"), "Avg payoff in view": st.column_config.NumberColumn(format="%,.0f"),
+                                     "Win % in view": st.column_config.NumberColumn(format="%.0f"), "POP %": st.column_config.NumberColumn(format="%.0f")})
+    sel = ev.selection.rows if ev and ev.selection else []
+    if not sel:
+        st.caption("Select a row to see its payoff and to open it in Plan live.")
+        return
+    row = df.iloc[sel[0]]
+    item = F["store"][int(row["_i"])]
+    qty = F["qty"]
+    S0 = item["spot"]
+    xs = np.linspace(S0 * 0.85, S0 * 1.15, 301)
+    pay = np.zeros(301)
+    for act, typ, k in item["legs"]:
+        px = _leg_px(item["opts"][(k, typ)], act, basis)
+        sg = 1 if act == "BUY" else -1
+        pay += sg * ((np.maximum(xs - k, 0.0) if typ == "CE" else np.maximum(k - xs, 0.0)) - px) * qty
+    f = go.Figure()
+    f.add_vrect(x0=S0 * (1 + F["view"][0] / 100), x1=S0 * (1 + F["view"][1] / 100), fillcolor="rgba(90,162,255,0.12)", line_width=0,
+                annotation_text="Your view", annotation_position="top left")
+    f.add_trace(go.Scatter(x=xs, y=np.where(pay >= 0, pay, 0), mode="none", fill="tozeroy", fillcolor="rgba(22,163,122,0.2)", hoverinfo="skip", showlegend=False))
+    f.add_trace(go.Scatter(x=xs, y=np.where(pay < 0, pay, 0), mode="none", fill="tozeroy", fillcolor="rgba(229,72,77,0.2)", hoverinfo="skip", showlegend=False))
+    f.add_trace(go.Scatter(x=xs, y=pay, mode="lines", line=dict(color="#5aa2ff", width=2.4), showlegend=False,
+                           hovertemplate="Spot %{x:,.0f}<br>₹%{y:,.0f}<extra>At expiry</extra>"))
+    f.add_hline(y=0, line_color="rgba(148,163,184,0.6)", line_width=1)
+    f.add_vline(x=S0, line=dict(color="#f2b84b", dash="dot"), annotation_text="Spot", annotation_position="top")
+    for act, typ, k in item["legs"]:
+        f.add_vline(x=k, line=dict(color="rgba(245,158,11,.4)", width=1, dash="dot"))
+    f.update_layout(height=340, margin=dict(l=8, r=8, t=24, b=8), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", xaxis_title="Spot at expiry")
+    f.update_yaxes(gridcolor="rgba(148,163,184,0.15)", zeroline=False, tickprefix="₹")
+    pchart(f)
+    dl, th = _finder_greeks(item, qty)
+    legs_txt = [dict(Leg=f"{a} {k} {t}", Expiry=f"{item['expiry']:%d %b}", Price=round(_leg_px(item['opts'][(k, t)], a, basis), 2),
+                     Bid=item["opts"][(k, t)]["bid"], Ask=item["opts"][(k, t)]["ask"], IV=round(item["opts"][(k, t)]["iv"] * 100, 1),
+                     OI=item["opts"][(k, t)]["oi"], Volume=item["opts"][(k, t)]["vol"]) for a, t, k in item["legs"]]
+    st.dataframe(pd.DataFrame(legs_txt), hide_index=True, width="stretch")
+    chips = [f'<span class="hx-chip">Net delta <b>{dl:,.1f}</b></span>', f'<span class="hx-chip">Theta per day <b>{money(th, True)}</b></span>',
+             f'<span class="hx-chip">POP <b>{row["POP %"]:.0f}%</b></span>', f'<span class="hx-chip">Risk <b>{row["Risk"]}</b></span>']
+    st.markdown(f'<div class="hx-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
+    st.button("Open in Plan live", type="primary", key="fnd_open", on_click=cb_finder_open, args=(int(row["_i"]),),
+              help="Loads these legs into the leg editor in Plan live, where you can change prices and see Greeks and risk checks.")
+    st.caption(f"Chain fetched {F['fetched']}. Prices are '{basis}' for {qty} units. Nothing is sent to the exchange.")
+
+
+# ============================================================================
 # APP
 # ============================================================================
 st.markdown(STYLE, unsafe_allow_html=True)
 with st.sidebar:
-    app_mode = st.radio("Mode", ["Historical replay", "Plan live"], horizontal=True, key="app_mode",
+    app_mode = st.radio("Mode", ["Historical replay", "Plan live", "Strategy finder"], key="app_mode",
                         help="Historical replay tests a strategy on past data. Plan live prices a new trade from the live option chain. "
-                             "Nothing is ever sent to the exchange.")
-if app_mode == "Plan live":
+                             "Strategy finder searches the live chain for the best-scoring strategies. Nothing is ever sent to the exchange.")
+if app_mode == "Strategy finder":
+    st.title("🔎 HedGEX Strategy Finder")
+    st.caption("Search the live option chain for strategies that fit your view, ranked by reward and risk. Plan only, no orders are sent.")
+elif app_mode == "Plan live":
     st.title("🎯 HedGEX Live Trade Planner")
     st.caption("Build a strategy on live prices and see payoff, Greeks and risk before you trade. Plan only, no orders are sent.")
 else:
@@ -2798,10 +3088,16 @@ with st.sidebar:
         auto = st.radio("Auto refresh", ["Off", "30 s", "60 s"], horizontal=True, key="plan_auto")
         st.button("Refresh prices now", on_click=cb_refresh, width="stretch")
 
-    st.subheader("3. Legs")
-    st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES), key="tpl", on_change=cb_template)
-    render_leg_editor(symbol, entry_date)
-    go_btn = st.button("Fetch and replay", type="primary", width="stretch") if app_mode == "Historical replay" else False
+    go_btn = False
+    if app_mode != "Strategy finder":
+        st.subheader("3. Legs")
+        st.selectbox("Start from a template", ["Choose a template"] + list(TEMPLATES), key="tpl", on_change=cb_template)
+        render_leg_editor(symbol, entry_date)
+        go_btn = st.button("Fetch and replay", type="primary", width="stretch") if app_mode == "Historical replay" else False
+
+if app_mode == "Strategy finder":
+    render_finder(source, symbol, int(lot), basis)
+    st.stop()
 
 if app_mode == "Plan live":
     {"Off": planner_static, "30 s": planner_30, "60 s": planner_60}[auto](source, symbol, int(lot), basis)
