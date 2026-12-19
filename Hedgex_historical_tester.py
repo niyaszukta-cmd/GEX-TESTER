@@ -2434,7 +2434,6 @@ def render_plan(plan: dict, stt: dict):
         _kpi("Max loss", ml, "neg", "At the first expiry, within ±15% of spot" if not stt["unl_loss"] else "Net short calls"),
         _kpi("Prob. of profit", f"{stt['pop'] * 100:.0f}%", "", f"Lognormal, ATM IV {plan['atm_iv'] * 100:.1f}%"),
         _kpi("Risk to reward", rr, "", "Loss : profit"),
-        _kpi("Expected P&L", money(stt["ev"], True), cls(stt["ev"]), "Probability weighted, zero drift"),
         _kpi("Break-even", ", ".join(f"{b:,.0f}" for b in stt["be"]) or "none", "", "Spot levels at expiry")])
     st.markdown(
         f'<div class="hx-hero"><div class="hx-main {"pos" if net >= 0 else "neg"}">'
@@ -2459,7 +2458,15 @@ def render_plan(plan: dict, stt: dict):
     st.markdown('<div class="hx-sec">What if</div>', unsafe_allow_html=True)
     maxd = max(0.0, plan["T_target"] * 365.0)
     c1, c2, c3 = st.columns(3)
-    move = c1.slider("Spot move (%)", -10.0, 10.0, 0.0, 0.25, key="sc_move")
+    munit = c1.radio("Spot move in", ["Percent", "Points"], horizontal=True, key="sc_unit")
+    if munit == "Points":
+        pts = c1.slider("Spot move (points)", -5000, 5000, 0, 25, key="sc_pts",
+                        help="Index points above or below the current level, from -5000 to +5000.")
+        move = pts / plan["spot"] * 100.0
+        c1.caption(f"{move:+.2f}% from {plan['spot']:,.0f}, scenario spot {plan['spot'] + pts:,.0f}")
+    else:
+        move = c1.slider("Spot move (%)", -10.0, 10.0, 0.0, 0.25, key="sc_move")
+        c1.caption(f"{plan['spot'] * move / 100.0:+,.0f} points from {plan['spot']:,.0f}")
     ivc = c2.slider("IV change (vol points)", -10.0, 10.0, 0.0, 0.5, key="sc_iv")
     days = c3.slider("Days passed", 0.0, float(max(round(maxd, 1), 0.1)), 0.0, 0.1, key="sc_days",
                      help="Time forward from now. At the maximum, the first expiry is reached.")
